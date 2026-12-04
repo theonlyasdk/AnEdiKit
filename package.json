@@ -1,7 +1,7 @@
 {
   "name": "anedikit",
   "private": true,
-  "version": "0.7.0",
+  "version": "1.0.0",
   "description": "All-in-one media toolkit for video, audio and image processing",
   "author": "theonlyasdk",
   "type": "module",

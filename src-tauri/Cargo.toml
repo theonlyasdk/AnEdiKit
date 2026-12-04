@@ -1,6 +1,6 @@
 [package]
 name = "anedikit"
-version = "0.7.0"
+version = "1.0.0"
 description = "AnEdiKit - all-in-one media toolkit for video, audio and image processing"
 authors = ["theonlyasdk"]
 edition = "2021"

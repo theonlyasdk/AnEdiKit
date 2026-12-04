@@ -22,7 +22,7 @@ export function AboutModal({ open, onOpenChange }: AboutModalProps) {
           <div className="flex items-center gap-2">
             <DialogTitle>AnEdiKit</DialogTitle>
             <Badge variant="secondary" className="font-mono text-xs">
-              v0.7.0
+              v1.0.0
             </Badge>
           </div>
           <DialogDescription>
