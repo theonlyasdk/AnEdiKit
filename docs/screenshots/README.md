@@ -11,6 +11,34 @@ Reference captures of the AnEdiKit interface, one folder per release version. De
 | 0.5.0 | 34 pages, 3 dialogs | 34 pages, 4 drawer views | Added PDF Tools, All Tools browser, UI & motion polish |
 | 1.0.0 | 8 highlights | none | React 19 + shadcn/ui + Tailwind v4 frontend, dual-mode themes, Command Palette |
 
+## 1.0.0
+
+Captured at `1280×800` (`1.5x` DPI) from the React + shadcn/ui + Tailwind v4 frontend (`frontend/dist`).
+
+### Dashboard
+![Dashboard](1.0.0/dashboard.png)
+
+### Convert Video Formats
+![Convert Video Formats](1.0.0/convert_video.png)
+
+### Download Video
+![Download Video](1.0.0/download_video.png)
+
+### Trim & Cut (Waveform)
+![Trim and Cut](1.0.0/trim_and_cut.png)
+
+### AI Background Remover
+![AI Background Remover](1.0.0/background_remover.png)
+
+### PDF Studio
+![PDF Studio](1.0.0/pdf_studio.png)
+
+### Settings & Dual-Mode Theme Presets
+![Settings and Theme Presets](1.0.0/settings.png)
+
+### Command Palette (`Ctrl+K`)
+![Command Palette](1.0.0/command_palette.png)
+
 ## 0.3.0
 
 Page captures are full height rather than viewport height. The app scrolls inside its own panels, so the capture grows the emulated viewport until nothing is left clipped. Width stays fixed, 1280 CSS px at 1.5x for desktop and 390 CSS px at 2x for mobile where the sidebar becomes a navigation drawer, while height follows the content: desktop runs from 1920x2273 for ordinary pages to 1920x3720 for Settings, and mobile from 780x2658 for drawer views to 780x6852 for Settings.
