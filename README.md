@@ -4,14 +4,20 @@ AnEdiKit is a lightweight, all-in-one desktop toolkit for creators that combines
 
 ## Screenshots
 
-![Video Conversion](docs/screenshots/0.5.0/convert_video.png)
-*Video Conversion: Transcode video formats with customizable codecs, quality presets, hardware acceleration, and live command preview.*
+![Dashboard](docs/screenshots/1.0.0/dashboard.png)
+*Dashboard: Smart file/URL drop router and categorized workspace for FFmpeg, yt-dlp, Image AI, and PDF Studio tools.*
 
-![Media Downloader](docs/screenshots/0.5.0/download_video.png)
-*Media Downloader: Download video and audio streams via yt-dlp with resolution presets, metadata embedding, and playlist support.*
+![Video Conversion](docs/screenshots/1.0.0/convert_video.png)
+*Video Conversion: Transcode video formats with customizable codecs, quality presets, hardware acceleration, smart output routing, and live CLI preview.*
 
-![Comparison View](docs/screenshots/0.5.0/modal_comparison.png)
-*Image & AI Processing: Local neural background removal and enhancement with interactive split-slider before/after comparison.*
+![Media Downloader](docs/screenshots/1.0.0/download_video.png)
+*Media Downloader: Download video and audio streams via yt-dlp with resolution presets, metadata embedding, and live command preview.*
+
+![Theme Presets & Settings](docs/screenshots/1.0.0/settings.png)
+*Dual-Mode Theme Presets: 14 curated themes with Light & Dark variations, acrylic glass controls, and custom Theme Builder.*
+
+![Command Palette](docs/screenshots/1.0.0/command_palette.png)
+*Command Palette (`Ctrl+K`): Instant keyboard-driven navigation across tools, actions, and themes.*
 
 For full reference captures across all desktop tools, mobile views, and dialogs, see the [Screenshots Index](docs/screenshots/README.md).
 
