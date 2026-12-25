@@ -32,6 +32,8 @@ export const DEFAULT_SETTINGS = {
   enableUserKits: false,
   showMediaPreview: true,
   useSystemTitlebar: false,
+  autoUpdateTools: false,
+  showToolDescriptions: false,
   hideScrollbarsOnHover: false,
   customFont: "",
   hwAccel: "auto",

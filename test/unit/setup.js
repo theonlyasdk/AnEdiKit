@@ -74,6 +74,30 @@ class MockElement {
     }
     return null;
   }
+  get type() {
+    return this._attributes.type ?? "";
+  }
+  set type(v) {
+    this._attributes.type = String(v);
+  }
+  get min() {
+    return this._attributes.min ?? "";
+  }
+  set min(v) {
+    this._attributes.min = String(v);
+  }
+  get max() {
+    return this._attributes.max ?? "";
+  }
+  set max(v) {
+    this._attributes.max = String(v);
+  }
+  get step() {
+    return this._attributes.step ?? "";
+  }
+  set step(v) {
+    this._attributes.step = String(v);
+  }
   get value() {
     return this._value;
   }
@@ -89,12 +113,48 @@ class MockElement {
   removeAttribute(k) {
     delete this._attributes[k];
   }
+  matches(sel) {
+    return String(sel)
+      .split(",")
+      .map((s) => s.trim())
+      .some((part) => {
+        if (!part) return false;
+        let rem = part;
+        const notMatch = rem.match(/:not\(([^)]+)\)/);
+        if (notMatch) {
+          rem = rem.replace(notMatch[0], "");
+          if (this.matches(notMatch[1])) return false;
+        }
+        const attrMatch = rem.match(/\[([^=\]]+)="([^"]*)"\]/);
+        if (attrMatch) {
+          rem = rem.replace(attrMatch[0], "");
+          if ((this.getAttribute(attrMatch[1]) ?? "") !== attrMatch[2]) return false;
+        }
+        const clsMatches = [...rem.matchAll(/\.([A-Za-z0-9_-]+)/g)];
+        for (const m of clsMatches) {
+          if (!this.classList.contains(m[1])) return false;
+          rem = rem.replace(m[0], "");
+        }
+        const tag = rem.trim();
+        if (tag && this.tagName !== tag.toUpperCase()) return false;
+        return true;
+      });
+  }
   querySelector(sel) {
-    return this.children.find((c) => c.tagName === sel.toUpperCase()) || null;
+    return this.querySelectorAll(sel)[0] || null;
   }
   querySelectorAll(sel) {
-    const parts = sel.split(",").map((s) => s.trim().toUpperCase());
-    return this.children.filter((c) => parts.includes(c.tagName) || (c.classList && parts.some((s) => s.startsWith(".") && c.classList.contains(s.slice(1).toLowerCase()))));
+    const out = [];
+    const walk = (node) => {
+      for (const child of node.children || []) {
+        if (typeof child.matches === "function" && child.matches(sel)) {
+          out.push(child);
+        }
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
   }
   appendChild(child) {
     if (child) child.parentElement = this;
@@ -198,8 +258,27 @@ const mockDoc = new MockDocument();
 globalThis.document = mockDoc;
 globalThis.window = {
   document: mockDoc,
-  addEventListener: () => {},
-  removeEventListener: () => {},
+  _listeners: new Map(),
+  addEventListener: (evt, fn) => {
+    if (!globalThis.window._listeners.has(evt)) globalThis.window._listeners.set(evt, []);
+    globalThis.window._listeners.get(evt).push(fn);
+  },
+  removeEventListener: (evt, fn) => {
+    if (!globalThis.window._listeners.has(evt)) return;
+    globalThis.window._listeners.set(
+      evt,
+      globalThis.window._listeners.get(evt).filter((cb) => cb !== fn)
+    );
+  },
+  dispatchEvent: (evt) => {
+    const type = typeof evt === "string" ? evt : evt?.type;
+    if (type && globalThis.window._listeners.has(type)) {
+      for (const fn of [...globalThis.window._listeners.get(type)]) {
+        fn(evt);
+      }
+    }
+    return true;
+  },
   navigator: { clipboard: { writeText: async () => {}, readText: async () => "" } },
   __TAURI__: null,
   CSS: { supports: () => true },

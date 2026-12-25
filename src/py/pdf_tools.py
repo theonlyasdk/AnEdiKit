@@ -57,11 +57,18 @@ def require_pdf_libs():
         raise RuntimeError("PDF support is not installed. Run: pip install -r requirements.txt") from exc
 
 
-def pages_from_spec(spec, count):
-    if not spec.strip():
+def pages_from_spec(spec, count, selection_mode=None):
+    if selection_mode == "none":
+        return []
+    if selection_mode == "all":
+        return list(range(count))
+    clean = (spec or "").strip()
+    if not clean:
+        if selection_mode == "subset":
+            return []
         return list(range(count))
     pages = []
-    for part in spec.replace(" ", "").split(","):
+    for part in clean.replace(" ", "").split(","):
         if not part:
             continue
         bounds = part.split("-", 1)
@@ -75,15 +82,22 @@ def pages_from_spec(spec, count):
 
 
 def output_path(params, suffix, extension=".pdf"):
-    custom = params.get("output_path", "").strip()
-    source = Path(params["files"][0])
+    custom = (params.get("output_path") or "").strip()
+    out_dir = (params.get("output_dir") or "").strip()
+    files = params.get("files") or []
+    stem = Path(files[0]).stem if files else "document"
     if custom:
         candidate = Path(custom)
         if candidate.suffix:
             candidate.parent.mkdir(parents=True, exist_ok=True)
             return candidate
         candidate.mkdir(parents=True, exist_ok=True)
-        return candidate / f"{source.stem}{suffix}{extension}"
+        return candidate / f"{stem}{suffix}{extension}"
+    if out_dir:
+        folder = Path(out_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder / f"{stem}{suffix}{extension}"
+    source = Path(files[0])
     return source.with_name(f"{source.stem}{suffix}{extension}")
 
 
@@ -151,60 +165,98 @@ def run(params):
         with open(destination, "wb") as stream: writer.write(stream)
 
     elif tool in {"Split PDF", "Extract Pages", "Remove Pages", "Organize PDF", "Rotate PDF", "Crop PDF"}:
-        _, PdfReader, _ = require_pdf_libs(); reader = PdfReader(str(files[0]))
+        _, PdfReader, PdfWriter = require_pdf_libs()
         if tool == "Organize PDF" and len(files) > 1:
-            # The organize queue can contain whole PDFs; flatten them in the
-            # exact drag-and-drop order so users can assemble documents easily.
-            from pypdf import PdfWriter
-            combined = PdfWriter()
-            for path in files:
-                source_reader = PdfReader(str(path)); [combined.add_page(page) for page in source_reader.pages]
-            temp = output_path(params, "_organize_source")
-            with open(temp, "wb") as stream: combined.write(stream)
-            reader = PdfReader(str(temp))
-        selected = pages_from_spec(params.get("pages", ""), len(reader.pages))
-        if tool == "Split PDF":
-            folder = output_path(params, "_split", ""); folder.mkdir(parents=True, exist_ok=True)
-            if params.get("split_mode", "individual") == "combined":
-                destination = folder / f"{files[0].stem}_selected.pdf"; write_selected(reader, selected, destination)
-            else:
-                for number, page_index in enumerate(selected, 1):
-                    write_selected(reader, [page_index], folder / f"{files[0].stem}_page_{page_index + 1}.pdf")
-                destination = folder
-        elif tool == "Remove Pages":
-            destination = output_path(params, "_pages_removed"); write_selected(reader, [i for i in range(len(reader.pages)) if i not in selected], destination)
+            readers = [PdfReader(str(path)) for path in files]
+            page_map = [
+                (reader, local_idx)
+                for reader in readers
+                for local_idx in range(len(reader.pages))
+            ]
+            total_pages = len(page_map)
+            selected = pages_from_spec(params.get("pages", ""), total_pages, params.get("selection_mode"))
+            if not selected:
+                raise ValueError("Select at least one page.")
+            destination = output_path(params, "_organized")
+            writer = PdfWriter()
+            for flat_idx in selected:
+                src_reader, local_idx = page_map[flat_idx]
+                writer.add_page(src_reader.pages[local_idx])
+            with open(destination, "wb") as stream:
+                writer.write(stream)
         else:
-            if tool == "Rotate PDF":
-                degrees = int(params.get("rotate_degrees", 90));
-                for index in selected: reader.pages[index].rotate(degrees)
-                destination = output_path(params, "_rotated"); write_selected(reader, range(len(reader.pages)), destination)
-            elif tool == "Crop PDF":
-                for index in selected:
-                    box = reader.pages[index].mediabox
-                    margin = float(params.get("crop_margin", 18)); box.lower_left = (box.left + margin, box.bottom + margin); box.upper_right = (box.right - margin, box.top - margin)
-                destination = output_path(params, "_cropped"); write_selected(reader, range(len(reader.pages)), destination)
+            reader = PdfReader(str(files[0]))
+            total_pages = len(reader.pages)
+            selected = pages_from_spec(params.get("pages", ""), total_pages, params.get("selection_mode"))
+            if not selected:
+                raise ValueError("Select at least one page.")
+            if tool == "Split PDF":
+                folder = output_path(params, "_split", ""); folder.mkdir(parents=True, exist_ok=True)
+                if params.get("split_mode", "individual") == "combined":
+                    destination = folder / f"{files[0].stem}_selected.pdf"; write_selected(reader, selected, destination)
+                else:
+                    for number, page_index in enumerate(selected, 1):
+                        write_selected(reader, [page_index], folder / f"{files[0].stem}_page_{page_index + 1}.pdf")
+                    destination = folder
+            elif tool == "Remove Pages":
+                remaining = [i for i in range(total_pages) if i not in selected]
+                if not remaining:
+                    raise ValueError("Cannot remove every page from the PDF.")
+                destination = output_path(params, "_pages_removed"); write_selected(reader, remaining, destination)
             else:
-                destination = output_path(params, "_extracted" if tool == "Extract Pages" else "_organized"); write_selected(reader, selected if tool == "Extract Pages" else (selected or range(len(reader.pages))), destination)
+                if tool == "Rotate PDF":
+                    degrees = int(params.get("rotate_degrees", 90))
+                    for index in selected:
+                        reader.pages[index].rotate(degrees)
+                    destination = output_path(params, "_rotated"); write_selected(reader, range(total_pages), destination)
+                elif tool == "Crop PDF":
+                    for index in selected:
+                        box = reader.pages[index].mediabox
+                        margin = float(params.get("crop_margin", 18))
+                        box.lower_left = (box.left + margin, box.bottom + margin)
+                        box.upper_right = (box.right - margin, box.top - margin)
+                    destination = output_path(params, "_cropped"); write_selected(reader, range(total_pages), destination)
+                else:
+                    destination = output_path(params, "_extracted" if tool == "Extract Pages" else "_organized")
+                    write_selected(reader, selected, destination)
 
     elif tool in {"JPG to PDF", "Scan to PDF"}:
-        from PIL import Image
-        from PIL import ImageOps
-        images = [Image.open(path).convert("RGB") for path in files]
-        if tool == "JPG to PDF":
-            margin = max(0, int(float(params.get("page_margin", 18))))
-            orientation = params.get("page_orientation", "auto")
-            prepared = []
-            for image in images:
-                width, height = image.size
-                landscape = orientation == "landscape" or (orientation == "auto" and width > height)
-                page = (max(width, height), min(width, height)) if landscape else (min(width, height), max(width, height))
-                canvas = Image.new("RGB", (page[0] + margin * 2, page[1] + margin * 2), "white")
-                fitted = ImageOps.contain(image, (page[0], page[1]))
-                canvas.paste(fitted, (margin + (page[0] - fitted.width) // 2, margin + (page[1] - fitted.height) // 2))
-                prepared.append(canvas)
-            images = prepared
+        from io import BytesIO
+        from PIL import Image, ImageOps
+        fitz, _, _ = require_pdf_libs()
         destination = output_path(params, "_images" if tool == "JPG to PDF" else "_scan")
-        images[0].save(destination, save_all=True, append_images=images[1:])
+        margin = max(0, int(float(params.get("page_margin", 18)))) if tool == "JPG to PDF" else 0
+        orientation = params.get("page_orientation", "auto")
+        pdf_doc = fitz.open()
+        try:
+            for index, path in enumerate(files):
+                progress(10 + int(index * 80 / max(1, len(files))), f"Embedding {path.name}")
+                with Image.open(path) as raw_img:
+                    img = ImageOps.exif_transpose(raw_img).convert("RGB")
+                    try:
+                        width, height = img.size
+                        if tool == "JPG to PDF":
+                            landscape = orientation == "landscape" or (orientation == "auto" and width > height)
+                            page_size = (max(width, height), min(width, height)) if landscape else (min(width, height), max(width, height))
+                            page_w = page_size[0] + margin * 2
+                            page_h = page_size[1] + margin * 2
+                            scale_fit = min(page_size[0] / max(1, width), page_size[1] / max(1, height))
+                            draw_w = width * scale_fit
+                            draw_h = height * scale_fit
+                            x0 = margin + (page_size[0] - draw_w) / 2
+                            y0 = margin + (page_size[1] - draw_h) / 2
+                        else:
+                            page_w, page_h = width, height
+                            x0, y0, draw_w, draw_h = 0, 0, width, height
+                        buf = BytesIO()
+                        img.save(buf, format="JPEG", quality=92)
+                        page = pdf_doc.new_page(width=float(page_w), height=float(page_h))
+                        page.insert_image(fitz.Rect(x0, y0, x0 + draw_w, y0 + draw_h), stream=buf.getvalue())
+                    finally:
+                        img.close()
+            pdf_doc.save(str(destination), deflate=True)
+        finally:
+            pdf_doc.close()
 
     elif tool == "PDF to JPG":
         fitz, _, _ = require_pdf_libs(); document = fitz.open(files[0]); folder = output_path(params, "_images", ""); folder.mkdir(parents=True, exist_ok=True)
@@ -248,18 +300,33 @@ def run(params):
         else:
             text = extract_text(files[0])
             if tool == "AI Summarizer":
-                sentences = re.split(r"(?<=[.!?])\s+", text); text = "# Summary\n\n" + "\n".join(f"- {s}" for s in sentences[:12])
+                sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+                top_n = sentences[:12]
+                text = f"# Extractive Summary (First {len(top_n)} Sentences)\n\n" + "\n".join(f"- {s}" for s in top_n)
             elif tool == "Translate PDF":
                 try:
                     import argostranslate.translate
-                    target_codes = {"English": "en", "Spanish": "es", "French": "fr"}
-                    target = target_codes.get(params.get("ai_option"), "en")
-                    translation = argostranslate.translate.get_translation_from_codes("en", target)
-                    if translation is None: raise RuntimeError("Install the required Argos Translate language package, then retry.")
-                    text = f"# Translation ({params.get('ai_option')})\n\n" + translation.translate(text)
+                    target_codes = {
+                        "English": "en",
+                        "Spanish": "es",
+                        "French": "fr",
+                        "German": "de",
+                        "Portuguese": "pt",
+                        "Italian": "it",
+                        "Chinese": "zh",
+                        "Japanese": "ja",
+                        "Hindi": "hi",
+                    }
+                    choice = params.get("target_lang") or params.get("ai_option") or "Spanish"
+                    target = target_codes.get(choice, choice if len(str(choice)) <= 5 else "es")
+                    source_lang = params.get("source_lang") or "en"
+                    translation = argostranslate.translate.get_translation_from_codes(source_lang, target)
+                    if translation is None:
+                        raise RuntimeError(f"Install the Argos Translate {source_lang}->{target} language package, then retry.")
+                    text = f"# Translation ({choice})\n\n" + translation.translate(text)
                 except ImportError as exc:
                     raise RuntimeError("Translate PDF requires the optional Argos Translate local language engine.") from exc
-            destination = output_path(params, "_summary" if tool == "AI Summarizer" else "_markdown", ".md")
+            destination = output_path(params, "_summary" if tool == "AI Summarizer" else ("_translated" if tool == "Translate PDF" else "_markdown"), ".md")
         destination.write_text(text, encoding="utf-8")
 
     elif tool in {"PDF to Word", "PDF to Excel", "PDF to PowerPoint"}:
@@ -272,7 +339,28 @@ def run(params):
             book = Workbook(); sheet = book.active; [sheet.append([line]) for line in text.splitlines() if line.strip()]; destination = output_path(params, "_tables", ".xlsx"); book.save(destination)
         else:
             from pptx import Presentation
-            deck = Presentation(); slide = deck.slides.add_slide(deck.slide_layouts[1]); slide.shapes.title.text = files[0].stem; slide.placeholders[1].text = text[:4000]; destination = output_path(params, "_slides", ".pptx"); deck.save(destination)
+            deck = Presentation()
+            lines = [ln for ln in text.splitlines() if ln.strip()]
+            chunks = []
+            cur = []
+            cur_len = 0
+            for ln in lines:
+                if cur and (cur_len + len(ln) > 1400 or len(cur) >= 16):
+                    chunks.append("\n".join(cur))
+                    cur = [ln]
+                    cur_len = len(ln)
+                else:
+                    cur.append(ln)
+                    cur_len += len(ln) + 1
+            if cur:
+                chunks.append("\n".join(cur))
+            if not chunks:
+                chunks = ["(No extractable text found)"]
+            for idx, chunk in enumerate(chunks, 1):
+                slide = deck.slides.add_slide(deck.slide_layouts[1])
+                slide.shapes.title.text = files[0].stem if len(chunks) == 1 else f"{files[0].stem} ({idx}/{len(chunks)})"
+                slide.placeholders[1].text = chunk
+            destination = output_path(params, "_slides", ".pptx"); deck.save(destination)
 
     elif tool in {"Word to PDF", "PowerPoint to PDF", "Excel to PDF"}:
         destination = output_path(params, "", ".pdf"); office_convert(files[0], destination, "pdf")
@@ -322,6 +410,7 @@ def run(params):
         result.save(destination)
 
     elif tool == "HTML to PDF":
+        from urllib.parse import urlparse
         try:
             configure_weasyprint_windows()
             from weasyprint import HTML
@@ -329,7 +418,15 @@ def run(params):
             raise RuntimeError("HTML to PDF requires WeasyPrint. Install it with the PDF dependencies.") from exc
         except OSError as exc:
             raise RuntimeError("WeasyPrint is installed, but Windows GTK/Pango DLLs are unavailable. Install the GTK3 runtime, add its bin folder to WEASYPRINT_DLL_DIRECTORIES, then retry. [WEASYPRINT_WINDOWS_SETUP]") from exc
-        destination = Path(params.get("output_path") or Path.cwd() / "webpage.pdf"); HTML(url=params["url"]).write_pdf(destination)
+        parsed_url = urlparse(params.get("url", ""))
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", parsed_url.netloc or "webpage").strip("_") or "webpage"
+        if (params.get("output_path") or "").strip() or (params.get("output_dir") or "").strip():
+            destination = output_path({**params, "files": [slug]}, "_web", ".pdf")
+        else:
+            docs_dir = Path.home() / "Documents"
+            docs_dir.mkdir(parents=True, exist_ok=True)
+            destination = docs_dir / f"{slug}_web.pdf"
+        HTML(url=params["url"]).write_pdf(destination)
 
     else:
         raise RuntimeError(f"{tool} requires a dedicated interactive editor or optional local engine and is not available in this build yet.")
@@ -338,19 +435,30 @@ def run(params):
     return {"success": True, "output_path": str(destination)}
 
 
-def preview_pages(path):
+def preview_pages(path, start=None, end=None, scale=0.8):
     if Path(path).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}:
         from PIL import Image
         from io import BytesIO
-        image = Image.open(path).convert("RGB"); buffer = BytesIO(); image.thumbnail((900, 1200)); image.save(buffer, format="PNG")
+        with Image.open(path) as raw:
+            image = raw.convert("RGB")
+            buffer = BytesIO()
+            image.thumbnail((900, 1200))
+            image.save(buffer, format="PNG")
         return ["data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")]
     fitz, _, _ = require_pdf_libs()
     document = fitz.open(path)
-    previews = []
-    for page in document:
-        pixmap = page.get_pixmap(matrix=fitz.Matrix(0.8, 0.8), alpha=False)
-        previews.append("data:image/png;base64," + base64.b64encode(pixmap.tobytes("png")).decode("ascii"))
-    return previews
+    try:
+        total = len(document)
+        s = max(0, int(start)) if start is not None else 0
+        e = min(total, int(end)) if end is not None else total
+        mat = fitz.Matrix(float(scale), float(scale))
+        previews = []
+        for idx in range(s, e):
+            pixmap = document[idx].get_pixmap(matrix=mat, alpha=False)
+            previews.append("data:image/png;base64," + base64.b64encode(pixmap.tobytes("png")).decode("ascii"))
+        return previews
+    finally:
+        document.close()
 
 
 def pdf_info(path):
@@ -419,12 +527,19 @@ def pdf_info(path):
 
 
 def main():
-    parser = argparse.ArgumentParser(); parser.add_argument("--params"); parser.add_argument("--preview"); parser.add_argument("--info"); args = parser.parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--params")
+    parser.add_argument("--preview")
+    parser.add_argument("--info")
+    parser.add_argument("--start", type=int, default=None)
+    parser.add_argument("--end", type=int, default=None)
+    parser.add_argument("--scale", type=float, default=0.8)
+    args = parser.parse_args()
     try:
         if args.info:
             print(json.dumps(pdf_info(args.info)), flush=True)
         elif args.preview:
-            print(json.dumps(preview_pages(args.preview)), flush=True)
+            print(json.dumps(preview_pages(args.preview, args.start, args.end, args.scale)), flush=True)
         else:
             result = run(json.loads(args.params)); print("ANEDIKIT_RESULT:" + json.dumps(result), flush=True)
     except Exception as exc:

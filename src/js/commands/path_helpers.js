@@ -1,7 +1,10 @@
 // AnEdiKit - Path/audio-container helpers + timestamp delegate.
 import { isAudioPath as isAudioPathPure } from "../media_types.js";
 import { resolveDestinationPathPure } from "../path_resolve.js";
-import { parseTimestampToSeconds as parseTimestampPure } from "../time_format.js";
+import {
+  formatSecondsToTimestamp as formatSecondsPure,
+  parseTimestampToSeconds as parseTimestampPure,
+} from "../time_format.js";
 
 // Delegated to media_types.js (single source of truth). Kept here for
 // backward compatibility — existing imports from commands.js keep working.
@@ -33,7 +36,51 @@ export function audioCodecToContainer(codec) {
 }
 
 
-export function resolveDestinationPath(defaultFileName, settings = {}, inputFile = "") {
+export function readOpt(options, id, fallback = "") {
+  if (options) {
+    if (Object.prototype.hasOwnProperty.call(options, id)) {
+      const val = options[id];
+      return val === undefined || val === null ? fallback : String(val);
+    }
+    return fallback;
+  }
+  if (typeof document !== "undefined") {
+    const el = document.getElementById(id);
+    if (el && el.value !== undefined && el.value !== null) return String(el.value);
+  }
+  return fallback;
+}
+
+export function readSelectOpt(options, id, fallback = "") {
+  const val = readOpt(options, id, fallback);
+  return val || fallback;
+}
+
+export function readBoolOpt(options, id, fallback = false) {
+  if (options) {
+    return Object.prototype.hasOwnProperty.call(options, id)
+      ? Boolean(options[id])
+      : fallback;
+  }
+  if (typeof document !== "undefined") {
+    const el = document.getElementById(id);
+    if (el && el.checked !== undefined) return Boolean(el.checked);
+  }
+  return fallback;
+}
+
+export function getOverwriteArg(extraParams = {}) {
+  return extraParams?.overwrite === false ? "-n" : "-y";
+}
+
+export function resolveDestinationPath(defaultFileName, settings = {}, inputFile = "", options = null) {
+  if (options) {
+    const currentInput = inputFile || "";
+    const customName = typeof options["output-file-name"] === "string"
+      ? options["output-file-name"].trim()
+      : "";
+    return resolveDestinationPathPure(defaultFileName, settings, currentInput, customName, "");
+  }
   // Thin DOM adapter over the pure resolver in path_resolve.js.
   const currentInput = inputFile || document.getElementById("input-file-path")?.value?.trim() || "";
   const customNameInput = document.getElementById("output-file-name");
@@ -46,6 +93,10 @@ let detectedHardwareInfo = null;
 
 
 // Delegated to time_format.js (was a duplicate copy).
+export function formatSecondsToTimestamp(seconds) {
+  return formatSecondsPure(seconds);
+}
+
 export function parseTimestampToSeconds(ts) {
   return parseTimestampPure(ts);
 }

@@ -1,18 +1,27 @@
 // Image & AI Processing Command Builders Module
 import { getLastImageAiOutDir } from "./storage.js";
+import { readOpt, readSelectOpt, readBoolOpt } from "./commands/path_helpers.js";
 
-export function resolveImageAiDestinationPath(defaultFileName, settings = {}, inputFile = "") {
+export function resolveImageAiDestinationPath(defaultFileName, settings = {}, inputFile = "", options = null) {
   const currentInput = inputFile || "";
   let outDir = "";
 
-  // 1. Check custom Image AI output directory
-  const imageOutDirInput = document.getElementById("image-ai-output-dir")?.value?.trim();
-  if (imageOutDirInput) {
-    outDir = imageOutDirInput;
-  } else {
-    const savedImageDir = getLastImageAiOutDir();
-    if (savedImageDir) {
-      outDir = savedImageDir;
+  if (settings.imageOutputDir && settings.imageOutputDir.trim()) {
+    outDir = settings.imageOutputDir.trim();
+  } else if (settings.customOutputDir && settings.customOutputDir.trim()) {
+    outDir = settings.customOutputDir.trim();
+  }
+
+  // 1. Check custom Image AI output directory (legacy DOM)
+  if (!outDir && !options) {
+    const imageOutDirInput = document.getElementById("image-ai-output-dir")?.value?.trim();
+    if (imageOutDirInput) {
+      outDir = imageOutDirInput;
+    } else {
+      const savedImageDir = getLastImageAiOutDir();
+      if (savedImageDir) {
+        outDir = savedImageDir;
+      }
     }
   }
 
@@ -34,19 +43,18 @@ export function resolveImageAiDestinationPath(defaultFileName, settings = {}, in
   return `${outDir.replace(/[/\\]+$/, "")}${sep}${defaultFileName}`;
 }
 
-export function buildBgRemoverCommand(inputFile, outputDir, settings = {}) {
+export function buildBgRemoverCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
   const src = inputFile || "C:\\Users\\User\\Pictures\\photo.png";
   const baseName = src.split(/[/\\]/).pop()?.replace(/\.[^/.]+$/, "") || "output";
-  const model = document.getElementById("bg-model")?.value || "u2net";
-  const outputMode = document.getElementById("bg-output-mode")?.value || "transparent";
-  const bgColor = document.getElementById("bg-color")?.value || "#ffffff";
-  const blurRadius = document.getElementById("bg-blur-radius")?.value || "25";
-  const shouldReplace = document.getElementById("ai-replace-source")?.checked || false;
+  const model = readSelectOpt(options, "bg-model", "u2net");
+  const outputMode = readSelectOpt(options, "bg-output-mode", "transparent");
+  const bgColor = readSelectOpt(options, "bg-color", "#ffffff");
+  const blurRadius = readOpt(options, "bg-blur-radius", "25") || "25";
+  const shouldReplace = readBoolOpt(options, "ai-replace-source", false);
   const device = settings.hwAccel || "auto";
 
   const defaultOut = `${baseName}_nobg.png`;
-  // Transparent output carries an alpha channel which JPEG cannot store.
-  // Forcing a .png destination avoids OSError: cannot write mode RGBA as JPEG.
   let dst;
   if (shouldReplace) {
     if (outputMode === "transparent" && /\.jpe?g$/i.test(src)) {
@@ -55,12 +63,12 @@ export function buildBgRemoverCommand(inputFile, outputDir, settings = {}) {
       dst = src;
     }
   } else {
-    dst = resolveImageAiDestinationPath(defaultOut, settings, src);
+    dst = resolveImageAiDestinationPath(defaultOut, settings, src, options);
   }
 
-  const fakeTileSize = parseInt(document.getElementById("fake-grid-tile-size")?.value || "0", 10) || 0;
-  const fakeGridTolerance = parseFloat(document.getElementById("fake-grid-tolerance")?.value || "14") || 14;
-  const fakeGapThreshold = parseFloat(document.getElementById("fake-gap-threshold")?.value || "15") || 15;
+  const fakeTileSize = parseInt(readOpt(options, "fake-grid-tile-size", "0") || "0", 10) || 0;
+  const fakeGridTolerance = parseFloat(readOpt(options, "fake-grid-tolerance", "14") || "14") || 14;
+  const fakeGapThreshold = parseFloat(readOpt(options, "fake-gap-threshold", "15") || "15") || 15;
 
   const params = {
     input_path: src,
@@ -85,18 +93,20 @@ export function buildBgRemoverCommand(inputFile, outputDir, settings = {}) {
   };
 }
 
-export function buildAiUpscalerCommand(inputFile, outputDir, settings = {}) {
+export function buildAiUpscalerCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
   const src = inputFile || "C:\\Users\\User\\Pictures\\photo.png";
   const baseName = src.split(/[/\\]/).pop()?.replace(/\.[^/.]+$/, "") || "output";
-  const scale = parseInt(document.getElementById("upscale-factor")?.value || "2", 10);
-  const model = document.getElementById("upscale-model")?.value || "realesrgan-x4plus";
-  const denoise = parseFloat(document.getElementById("upscale-denoise")?.value || "0");
-  const shouldReplace = document.getElementById("ai-replace-source")?.checked || false;
+  const scale = parseInt(readSelectOpt(options, "upscale-factor", "2"), 10) || 2;
+  const rawModel = readSelectOpt(options, "upscale-model", "realesrgan-x4plus");
+  const model = rawModel === "realesrgan" ? "realesrgan-x4plus" : rawModel;
+  const denoise = parseFloat(readOpt(options, "upscale-denoise", "0") || "0") || 0;
+  const shouldReplace = readBoolOpt(options, "ai-replace-source", false);
   const device = settings.hwAccel || "auto";
 
   const ext = (src.split(".").pop() || "png").toLowerCase();
   const defaultOut = `${baseName}_${scale}x_upscaled.${ext === "jpg" ? "png" : ext}`;
-  const dst = shouldReplace ? src : resolveImageAiDestinationPath(defaultOut, settings, src);
+  const dst = shouldReplace ? src : resolveImageAiDestinationPath(defaultOut, settings, src, options);
   const params = {
     input_path: src,
     output_path: dst,
@@ -116,18 +126,19 @@ export function buildAiUpscalerCommand(inputFile, outputDir, settings = {}) {
   };
 }
 
-export function buildVectorizerCommand(inputFile, outputDir, settings = {}) {
+export function buildVectorizerCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
   const src = inputFile || "C:\\Users\\User\\Pictures\\graphic.png";
   const baseName = src.split(/[/\\]/).pop()?.replace(/\.[^/.]+$/, "") || "output";
-  const mode = document.getElementById("vec-mode")?.value || "color";
-  const numColors = parseInt(document.getElementById("vec-colors")?.value || "8", 10);
-  const tolerance = parseFloat(document.getElementById("vec-tolerance")?.value || "1.0");
-  const monochromeColor = document.getElementById("vec-mono-color")?.value || "#000000";
-  const shouldReplace = document.getElementById("ai-replace-source")?.checked || false;
+  const mode = readSelectOpt(options, "vec-mode", "color");
+  const numColors = parseInt(readOpt(options, "vec-colors", "8") || "8", 10) || 8;
+  const tolerance = parseFloat(readOpt(options, "vec-tolerance", "1.0") || "1.0") || 1.0;
+  const monochromeColor = readSelectOpt(options, "vec-mono-color", "#000000");
+  const shouldReplace = readBoolOpt(options, "ai-replace-source", false);
   const device = settings.hwAccel || "auto";
 
   const defaultOut = `${baseName}_vector.svg`;
-  const dst = shouldReplace && src.toLowerCase().endsWith(".svg") ? src : resolveImageAiDestinationPath(defaultOut, settings, src);
+  const dst = shouldReplace && src.toLowerCase().endsWith(".svg") ? src : resolveImageAiDestinationPath(defaultOut, settings, src, options);
   const params = {
     input_path: src,
     output_path: dst,
@@ -148,17 +159,18 @@ export function buildVectorizerCommand(inputFile, outputDir, settings = {}) {
   };
 }
 
-export function buildRestoreDenoiseCommand(inputFile, outputDir, settings = {}) {
+export function buildRestoreDenoiseCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
   const src = inputFile || "C:\\Users\\User\\Pictures\\photo.png";
   const baseName = src.split(/[/\\]/).pop()?.replace(/\.[^/.]+$/, "") || "output";
-  const method = document.getElementById("rest-method")?.value || "nlmeans";
-  const strength = parseFloat(document.getElementById("rest-strength")?.value || "10");
-  const shouldReplace = document.getElementById("ai-replace-source")?.checked || false;
+  const method = readSelectOpt(options, "rest-method", "nlmeans");
+  const strength = parseFloat(readOpt(options, "rest-strength", "10") || "10") || 10;
+  const shouldReplace = readBoolOpt(options, "ai-replace-source", false);
   const device = settings.hwAccel || "auto";
 
   const ext = (src.split(".").pop() || "png").toLowerCase();
   const defaultOut = `${baseName}_restored.${ext}`;
-  const dst = shouldReplace ? src : resolveImageAiDestinationPath(defaultOut, settings, src);
+  const dst = shouldReplace ? src : resolveImageAiDestinationPath(defaultOut, settings, src, options);
   const params = {
     input_path: src,
     output_path: dst,
@@ -177,15 +189,24 @@ export function buildRestoreDenoiseCommand(inputFile, outputDir, settings = {}) 
   };
 }
 
-export function buildIconGeneratorCommand(inputFile, outputDir, settings = {}) {
+export function buildIconGeneratorCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
   const src = inputFile || "C:\\Users\\User\\Pictures\\logo.png";
   const baseName = src.split(/[/\\]/).pop()?.replace(/\.[^/.]+$/, "") || "app_icons";
-  const fitMode = document.getElementById("icon-fit-mode")?.value || "contain";
-  const bgColor = document.getElementById("icon-bg-color")?.value || "transparent";
+  const fitMode = readSelectOpt(options, "icon-fit-mode", "contain");
+  const bgColor = readSelectOpt(options, "icon-bg-color", "transparent");
   const device = settings.hwAccel || "auto";
 
-  const customOut = document.getElementById("image-ai-output-dir")?.value?.trim() || "";
-  let outDir = customOut || `${settings.outputDir || "C:\\Users\\User\\Pictures"}\\${baseName}_icons`;
+  let outDir = "";
+  const explicitOut = settings.imageOutputDir?.trim() || settings.customOutputDir?.trim() || "";
+  if (explicitOut) {
+    const isWindows = explicitOut.includes("\\") || /^[a-zA-Z]:/.test(explicitOut);
+    const sep = isWindows ? "\\" : "/";
+    outDir = `${explicitOut.replace(/[/\\]+$/, "")}${sep}${baseName}_icons`;
+  } else {
+    const customOut = !options ? (document.getElementById("image-ai-output-dir")?.value?.trim() || "") : "";
+    outDir = customOut || `${settings.outputDir || "C:\\Users\\User\\Pictures"}\\${baseName}_icons`;
+  }
 
   const params = {
     input_path: src,
@@ -204,16 +225,17 @@ export function buildIconGeneratorCommand(inputFile, outputDir, settings = {}) {
   };
 }
 
-export function buildMetadataCleanerCommand(inputFile, outputDir, settings = {}) {
+export function buildMetadataCleanerCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
   const src = inputFile || "C:\\Users\\User\\Pictures\\photo.jpg";
   const baseName = src.split(/[/\\]/).pop()?.replace(/\.[^/.]+$/, "") || "output";
-  const action = document.getElementById("meta-action")?.value || "strip_all";
-  const shouldReplace = document.getElementById("ai-replace-source")?.checked || false;
+  const action = readSelectOpt(options, "meta-action", "strip_all");
+  const shouldReplace = readBoolOpt(options, "ai-replace-source", false);
   const device = settings.hwAccel || "auto";
 
   const ext = (src.split(".").pop() || "jpg").toLowerCase();
   const defaultOut = `${baseName}_clean.${ext}`;
-  const dst = shouldReplace ? src : resolveImageAiDestinationPath(defaultOut, settings, src);
+  const dst = shouldReplace ? src : resolveImageAiDestinationPath(defaultOut, settings, src, options);
   const params = {
     input_path: src,
     output_path: dst,

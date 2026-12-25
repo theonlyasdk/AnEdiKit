@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   RiAddLine,
   RiCloseLine,
@@ -20,6 +20,14 @@ import { ComparisonModal } from "@/components/modals/ComparisonModal";
 import { LogDrawer } from "@/components/workspace/LogDrawer";
 import { OutputTargetCard } from "@/components/workspace/OutputTargetCard";
 import { useJobExecutor } from "@/hooks/useJobExecutor";
+import { buildToolCommand, disambiguateDestination } from "@/lib/commandAdapter";
+import {
+  canAcquireForegroundJob,
+  cancelPendingJobWaiter,
+  checkOverwriteBeforeRun,
+  createJobId,
+  waitForJobFinish,
+} from "@/lib/jobRunner";
 import { getSmartOutputDirForTool } from "@/lib/smartOutputDir";
 import { tauriApi } from "@/lib/tauri";
 import { useJobStore } from "@/stores/useJobStore";
@@ -32,24 +40,17 @@ interface ImageAiToolViewProps {
   toolId: string;
 }
 
-const IMAGE_TASK_MAP: Record<string, string> = {
-  bg_remover: "bg_remove",
-  ai_upscaler: "upscale",
-  vectorizer: "vectorize",
-  restore_denoise: "restore",
-  icon_generator: "icon_gen",
-  metadata_cleaner: "metadata",
-};
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|bmp|tiff?|gif)$/i;
 
 export function ImageAiToolView({ toolId }: ImageAiToolViewProps) {
   const imageQueue = useMediaStore((s) => s.imageQueue);
   const addImageFiles = useMediaStore((s) => s.addImageFiles);
   const removeImageFile = useMediaStore((s) => s.removeImageFile);
   const clearImageQueue = useMediaStore((s) => s.clearImageQueue);
+  const updateImageItem = useMediaStore((s) => s.updateImageItem);
   const outputDirByTool = useMediaStore((s) => s.outputDirByTool);
   const settings = useSettingsStore((s) => s.settings);
   const paramsByTool = useToolParamsStore((s) => s.paramsByTool);
-  const getToolParams = useToolParamsStore((s) => s.getToolParams);
   const setToolParam = useToolParamsStore((s) => s.setToolParam);
   const isRunning = useJobStore((s) => s.isRunning);
   const startJob = useJobStore((s) => s.startJob);
@@ -67,10 +68,10 @@ export function ImageAiToolView({ toolId }: ImageAiToolViewProps) {
       "bg-output-mode": "transparent",
       "bg-color": "#ffffff",
       "upscale-factor": "2",
-      "upscale-model": "realesrgan",
+      "upscale-model": "lanczos",
       "vec-mode": "color",
       "vec-colors": 8,
-      "rest-method": "nlm",
+      "rest-method": "nlmeans",
       "rest-strength": 50,
       "icon-fit-mode": "contain",
       "meta-action": "strip_all",
@@ -79,10 +80,37 @@ export function ImageAiToolView({ toolId }: ImageAiToolViewProps) {
   );
 
   const params = useMemo(
-    () => getToolParams(toolId, defaults),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    () => ({
+      ...defaults,
+      ...(paramsByTool[toolId] ?? {}),
+    }),
     [toolId, defaults, paramsByTool],
   );
+
+  useEffect(() => {
+    const onNativeDrop = (e: Event) => {
+      if (isRunning) return;
+      const paths = (e as CustomEvent<{ paths?: string[] }>).detail?.paths ?? [];
+      const imgs = paths.filter((p) => IMAGE_EXT_RE.test(p));
+      if (imgs.length > 0) addImageFiles(imgs);
+    };
+    window.addEventListener("anedikit:native-drop", onNativeDrop);
+    return () => window.removeEventListener("anedikit:native-drop", onNativeDrop);
+  }, [addImageFiles, isRunning]);
+
+  const basenameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of imageQueue) {
+      counts.set(item.fileName, (counts.get(item.fileName) ?? 0) + 1);
+    }
+    return counts;
+  }, [imageQueue]);
+
+  const rawOutDir = outputDirByTool[toolId];
+  const effectiveOutDir =
+    rawOutDir !== undefined && rawOutDir.trim() !== ""
+      ? rawOutDir.trim()
+      : getSmartOutputDirForTool(toolId, settings.outputDir);
 
   const handleAddImages = async () => {
     const picked = await tauriApi.pickFiles("image");
@@ -90,27 +118,146 @@ export function ImageAiToolView({ toolId }: ImageAiToolViewProps) {
   };
 
   const handleExecute = async () => {
+    if (!canAcquireForegroundJob()) return;
     if (imageQueue.length === 0) return;
+
+    const hasIncomplete = imageQueue.some((i) => i.status !== "done");
+    const targets = hasIncomplete
+      ? imageQueue.filter((i) => i.status !== "done")
+      : imageQueue;
+
+    const usedDests = new Set<string>();
+    const planned = targets.map((item) => {
+      const built = buildToolCommand(
+        toolId,
+        item.filePath,
+        effectiveOutDir,
+        settings,
+        {
+          ...params,
+          "ai-replace-source": replaceSource,
+        },
+        { overwrite: replaceSource || !settings.promptOverwrite },
+      );
+
+      let dest = built.destination || "";
+      if (!replaceSource && dest) {
+        dest = disambiguateDestination(dest, usedDests);
+      }
+      const baseParams = { ...(built.params ?? {}) };
+      if (dest) {
+        if (toolId === "icon_generator") {
+          baseParams.output_dir = dest;
+        } else {
+          baseParams.output_path = dest;
+        }
+      }
+
+      return {
+        item,
+        task: built.task || toolId,
+        dest,
+        paramsObj: baseParams,
+      };
+    });
+
+    const overwriteCheck = replaceSource
+      ? {
+          proceed: true,
+          overwriteAllowed: true,
+          existingPaths: new Set<string>(),
+        }
+      : await checkOverwriteBeforeRun(
+          toolId === "icon_generator" ? [] : planned.map((p) => p.dest),
+          settings.promptOverwrite,
+          true,
+        );
+    if (!overwriteCheck.proceed) return;
+
     clearLogs();
-    startJob(toolId);
-    const task = IMAGE_TASK_MAP[toolId] || toolId;
-    const payload = {
-      files: imageQueue.map((i) => i.filePath),
-      output_dir:
-        outputDirByTool[toolId] ||
-        getSmartOutputDirForTool(toolId, settings.outputDir),
-      replace_source: replaceSource,
-      params,
-    };
-    try {
-      await tauriApi.executeImageAi(task, JSON.stringify(payload));
-    } catch (err) {
-      useJobStore.getState().appendLog(`Error: ${String(err)}`);
-      useJobStore.getState().finishJob({
-        success: false,
-        exit_code: -1,
-        message: String(err),
+    for (const entry of planned) {
+      if (
+        !replaceSource &&
+        toolId !== "icon_generator" &&
+        !overwriteCheck.overwriteAllowed &&
+        entry.dest &&
+        overwriteCheck.existingPaths.has(entry.dest.toLowerCase())
+      ) {
+        updateImageItem(entry.item.id, {
+          status: "done",
+          outputPath: entry.dest,
+          error: undefined,
+        });
+        useJobStore
+          .getState()
+          .appendLog(`Skipped existing output: ${entry.dest}`);
+        continue;
+      }
+
+      const jobId = createJobId();
+      updateImageItem(entry.item.id, {
+        status: "running",
+        outputPath: undefined,
+        error: undefined,
       });
+      const started = startJob(toolId, entry.dest || null, jobId);
+      if (!started) {
+        updateImageItem(entry.item.id, {
+          status: "error",
+          error: "Another job is running",
+        });
+        break;
+      }
+
+      const finalParams = {
+        ...entry.paramsObj,
+        overwrite:
+          replaceSource ||
+          overwriteCheck.overwriteAllowed ||
+          !settings.promptOverwrite,
+      };
+
+      try {
+        await tauriApi.executeImageAi(
+          entry.task,
+          JSON.stringify(finalParams),
+          jobId,
+        );
+        const finish = await waitForJobFinish(jobId);
+        if (finish.cancelled) {
+          updateImageItem(entry.item.id, {
+            status: "error",
+            error: "Cancelled",
+          });
+          break;
+        }
+        if (finish.success) {
+          updateImageItem(entry.item.id, {
+            status: "done",
+            outputPath: finish.output_path ?? (entry.dest || undefined),
+            error: undefined,
+          });
+        } else {
+          updateImageItem(entry.item.id, {
+            status: "error",
+            error: finish.message,
+          });
+        }
+      } catch (err) {
+        const msg = String(err);
+        cancelPendingJobWaiter(jobId, msg);
+        updateImageItem(entry.item.id, {
+          status: "error",
+          error: msg,
+        });
+        useJobStore.getState().appendLog(`Error (${entry.item.fileName}): ${msg}`);
+        useJobStore.getState().finishJob({
+          job_id: jobId,
+          success: false,
+          exit_code: -1,
+          message: msg,
+        });
+      }
     }
   };
 
@@ -121,6 +268,13 @@ export function ImageAiToolView({ toolId }: ImageAiToolViewProps) {
     onExecute: handleExecute,
     onCancel: () => tauriApi.cancelJob().catch(() => {}),
   });
+
+  const normalizedRestMethod =
+    params["rest-method"] === "nlm"
+      ? "nlmeans"
+      : params["rest-method"] === "sharpen"
+        ? "deblur_sharpen"
+        : String(params["rest-method"] ?? "nlmeans");
 
   return (
     <div className="flex flex-col gap-3.5">
@@ -177,40 +331,55 @@ export function ImageAiToolView({ toolId }: ImageAiToolViewProps) {
           ) : (
             <ScrollArea className="max-h-36 rounded-md border">
               <div className="divide-y">
-                {imageQueue.map((item) => (
-                  <div
-                    key={item.id}
-                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
-                  >
-                    <span className="truncate">{item.fileName}</span>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {item.outputPath && (
+                {imageQueue.map((item) => {
+                  const hasDup = (basenameCounts.get(item.fileName) ?? 0) > 1;
+                  const canCompare =
+                    Boolean(item.outputPath) && toolId !== "icon_generator";
+                  return (
+                    <div
+                      key={item.id}
+                      title={item.error ? `${item.filePath} — ${item.error}` : item.filePath}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium">{item.fileName}</div>
+                        {hasDup && (
+                          <div className="truncate font-mono text-[10px] text-muted-foreground">
+                            {item.filePath}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {canCompare && (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            onClick={() =>
+                              setComparePair({
+                                before: item.filePath,
+                                after: item.outputPath!,
+                              })
+                            }
+                            title="Compare before/after"
+                          >
+                            <RiContrast2Line data-icon="inline-start" />
+                            Compare
+                          </Button>
+                        )}
+                        <Badge variant="outline">{item.status}</Badge>
                         <Button
                           variant="ghost"
-                          size="xs"
-                          onClick={() =>
-                            setComparePair({
-                              before: item.filePath,
-                              after: item.outputPath!,
-                            })
-                          }
-                          title="Compare before/after"
+                          size="icon-xs"
+                          aria-label={`Remove ${item.fileName}`}
+                          title={`Remove ${item.fileName}`}
+                          onClick={() => removeImageFile(item.id)}
                         >
-                          <RiContrast2Line data-icon="inline-start" />
-                          Compare
+                          <RiCloseLine />
                         </Button>
-                      )}
-                      <Badge variant="outline">{item.status}</Badge>
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        onClick={() => removeImageFile(item.id)}
-                      >
-                        <RiCloseLine />
-                      </Button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </ScrollArea>
           )}
@@ -220,7 +389,7 @@ export function ImageAiToolView({ toolId }: ImageAiToolViewProps) {
 
         <section className="flex flex-col gap-3">
           <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            Neural & Image Options
+            Image Processing Options
           </span>
           <FieldGroup className="flex flex-col gap-3">
             <div
@@ -273,12 +442,13 @@ export function ImageAiToolView({ toolId }: ImageAiToolViewProps) {
                   />
                   <SelectField
                     id="upscale-model"
-                    label="Model"
-                    value={String(params["upscale-model"] ?? "realesrgan")}
+                    label="Resampling Mode"
+                    value={String(params["upscale-model"] ?? "lanczos")}
                     onValueChange={(v) => setToolParam(toolId, "upscale-model", v)}
                     options={[
-                      { value: "realesrgan", label: "Real-ESRGAN" },
-                      { value: "lanczos", label: "Lanczos + Sharpen (Fast)" },
+                      { value: "lanczos", label: "Perceptual Lanczos + Sharpen" },
+                      { value: "clarity_hdr", label: "HDR Clarity (CLAHE + Lanczos)" },
+                      { value: "realesrgan", label: "Detail Sharpen (Lanczos)" },
                     ]}
                   />
                 </>
@@ -312,12 +482,14 @@ export function ImageAiToolView({ toolId }: ImageAiToolViewProps) {
                   <SelectField
                     id="rest-method"
                     label="Restoration Method"
-                    value={String(params["rest-method"] ?? "nlm")}
+                    value={normalizedRestMethod}
                     onValueChange={(v) => setToolParam(toolId, "rest-method", v)}
                     options={[
-                      { value: "nlm", label: "Non-Local Means Denoise" },
+                      { value: "nlmeans", label: "Non-Local Means Denoise" },
                       { value: "bilateral", label: "Bilateral Edge-Preserving" },
-                      { value: "sharpen", label: "Unsharp Mask Sharpen" },
+                      { value: "deblur_sharpen", label: "Unsharp Mask Sharpen" },
+                      { value: "clahe_enhance", label: "Contrast & Clarity (CLAHE)" },
+                      { value: "guided_filter", label: "Edge-Preserving Smooth" },
                     ]}
                   />
                   <SliderField

@@ -13,6 +13,7 @@ import {
   isAudioPath,
   audioCodecToContainer,
   resolveDestinationPath,
+  formatSecondsToTimestamp,
   parseTimestampToSeconds,
 } from "./commands/path_helpers.js";
 import {
@@ -46,6 +47,7 @@ import {
   buildYtDlpAudioCommand,
   buildYtDlpPlaylistCommand,
   buildYtDlpSubtitlesCommand,
+  getPlaylistArchivePath,
 } from "./commands/ytdlp_builders.js";
 import {
   buildSpeedMotionCommand,
@@ -61,6 +63,7 @@ export {
   isAudioPath,
   audioCodecToContainer,
   resolveDestinationPath,
+  formatSecondsToTimestamp,
   parseTimestampToSeconds,
   setDetectedHardware,
   getResolvedHwaccel,
@@ -88,6 +91,7 @@ export {
   buildYtDlpAudioCommand,
   buildYtDlpPlaylistCommand,
   buildYtDlpSubtitlesCommand,
+  getPlaylistArchivePath,
   buildSpeedMotionCommand,
   buildAspectCropCommand,
   buildStabilizeCommand,
@@ -132,56 +136,56 @@ export function buildCommandForTool(
     case "pdf_intelligence":
       return null;
     case "convert":
-      return buildConvertCommand(inputFile, outputDir, settings);
+      return buildConvertCommand(inputFile, outputDir, settings, extraParams);
     case "extract_audio":
-      return buildAudioExtractCommand(inputFile, outputDir, settings);
+      return buildAudioExtractCommand(inputFile, outputDir, settings, extraParams);
     case "trim":
-      return buildTrimCommand(inputFile, outputDir, settings);
+      return buildTrimCommand(inputFile, outputDir, settings, extraParams);
     case "speed_motion":
-      return buildSpeedMotionCommand(inputFile, outputDir, settings);
+      return buildSpeedMotionCommand(inputFile, outputDir, settings, extraParams.durationSec ?? null, extraParams);
     case "aspect_crop":
-      return buildAspectCropCommand(inputFile, outputDir, settings);
+      return buildAspectCropCommand(inputFile, outputDir, settings, extraParams.durationSec ?? null, extraParams);
     case "stabilize":
-      return buildStabilizeCommand(inputFile, outputDir, settings);
+      return buildStabilizeCommand(inputFile, outputDir, settings, extraParams.durationSec ?? null, extraParams);
     case "loop_duration":
-      return buildLoopDurationCommand(inputFile, outputDir, settings);
+      return buildLoopDurationCommand(inputFile, outputDir, settings, extraParams);
     case "normalize":
-      return buildNormalizeCommand(inputFile, outputDir, settings);
+      return buildNormalizeCommand(inputFile, outputDir, settings, extraParams.durationSec ?? null, extraParams);
     case "compress":
-      return buildCompressCommand(inputFile, outputDir, settings);
+      return buildCompressCommand(inputFile, outputDir, settings, extraParams);
     case "compress_audio":
-      return buildCompressAudioCommand(inputFile, outputDir, settings);
+      return buildCompressAudioCommand(inputFile, outputDir, settings, extraParams);
     case "audio_tags":
       return buildAudioTagsCommand(inputFile, outputDir, settings, extraParams);
     case "merge":
-      return buildMergeCommand(extraParams.mergeFiles || [], outputDir, settings, extraParams.concatListPath);
+      return buildMergeCommand(extraParams.mergeFiles || [], outputDir, settings, extraParams.concatListPath, extraParams);
     case "mute_replace":
-      return buildMuteReplaceCommand(inputFile, outputDir, settings);
+      return buildMuteReplaceCommand(inputFile, outputDir, settings, extraParams);
     case "gif_frames":
-      return buildGifFramesCommand(inputFile, outputDir, settings);
+      return buildGifFramesCommand(inputFile, outputDir, settings, extraParams);
     case "bg_remover":
-      return buildBgRemoverCommand(inputFile, outputDir, settings);
+      return buildBgRemoverCommand(inputFile, outputDir, settings, extraParams);
     case "ai_upscaler":
-      return buildAiUpscalerCommand(inputFile, outputDir, settings);
+      return buildAiUpscalerCommand(inputFile, outputDir, settings, extraParams);
     case "vectorizer":
-      return buildVectorizerCommand(inputFile, outputDir, settings);
+      return buildVectorizerCommand(inputFile, outputDir, settings, extraParams);
     case "restore_denoise":
-      return buildRestoreDenoiseCommand(inputFile, outputDir, settings);
+      return buildRestoreDenoiseCommand(inputFile, outputDir, settings, extraParams);
     case "icon_generator":
-      return buildIconGeneratorCommand(inputFile, outputDir, settings);
+      return buildIconGeneratorCommand(inputFile, outputDir, settings, extraParams);
     case "metadata_cleaner":
-      return buildMetadataCleanerCommand(inputFile, outputDir, settings);
+      return buildMetadataCleanerCommand(inputFile, outputDir, settings, extraParams);
     case "custom":
-      return buildCustomCommand(inputFile, outputDir, settings);
+      return buildCustomCommand(inputFile, outputDir, settings, extraParams);
     case "ytdlp_video":
-      return buildYtDlpVideoCommand(extraParams.url, outputDir, settings);
+      return buildYtDlpVideoCommand(extraParams.url, outputDir, settings, extraParams);
     case "ytdlp_audio":
-      return buildYtDlpAudioCommand(extraParams.url, outputDir, settings);
+      return buildYtDlpAudioCommand(extraParams.url, outputDir, settings, extraParams);
     case "ytdlp_playlist":
-      return buildYtDlpPlaylistCommand(extraParams.url, outputDir, settings, extraParams.selectedIndices);
+      return buildYtDlpPlaylistCommand(extraParams.url, outputDir, settings, extraParams.selectedIndices, extraParams);
     case "ytdlp_subtitles":
-      return buildYtDlpSubtitlesCommand(extraParams.url, outputDir, settings);
+      return buildYtDlpSubtitlesCommand(extraParams.url, outputDir, settings, extraParams);
     default:
-      return buildConvertCommand(inputFile, outputDir, settings);
+      return buildConvertCommand(inputFile, outputDir, settings, extraParams);
   }
 }

@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import {
   RiAddLine,
   RiCloseLine,
@@ -13,7 +13,7 @@ import { tauriApi, toAssetUrl } from "@/lib/tauri";
 import { useJobStore } from "@/stores/useJobStore";
 import { useMediaStore } from "@/stores/useMediaStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
-import { isAudioPath, setCachedMediaProbe } from "@core/commands.js";
+import { isAudioPath } from "@core/commands.js";
 import { cn } from "@/lib/utils";
 
 interface MediaInputCardProps {
@@ -30,31 +30,32 @@ export const MediaInputCard = memo(function MediaInputCard({
   const inputFile = useMediaStore((s) => s.inputFile);
   const mediaInfo = useMediaStore((s) => s.mediaInfo);
   const isProbing = useMediaStore((s) => s.isProbing);
-  const setInputFile = useMediaStore((s) => s.setInputFile);
-  const setMediaInfo = useMediaStore((s) => s.setMediaInfo);
-  const setIsProbing = useMediaStore((s) => s.setIsProbing);
+  const probeError = useMediaStore((s) => s.probeError);
+  const selectAndProbeFile = useMediaStore((s) => s.selectAndProbeFile);
+  const clearInputFile = useMediaStore((s) => s.clearInputFile);
   const addBatchFiles = useMediaStore((s) => s.addBatchFiles);
   const isRunning = useJobStore((s) => s.isRunning);
   const showMediaPreview = useSettingsStore((s) => s.settings.showMediaPreview);
   const [dragging, setDragging] = useState(false);
 
-  const loadFile = async (picked: string) => {
-    setInputFile(picked);
-    setIsProbing(true);
-    try {
-      const info = await tauriApi.getMediaInfo(picked);
-      setMediaInfo(info);
-      setCachedMediaProbe(picked, info as unknown as Record<string, unknown>);
-    } catch {
-      setMediaInfo(null);
-    } finally {
-      setIsProbing(false);
-    }
-  };
+  useEffect(() => {
+    const onNativeDrop = (e: Event) => {
+      if (isRunning) return;
+      const paths = (e as CustomEvent<{ paths?: string[] }>).detail?.paths ?? [];
+      if (paths.length === 0) return;
+      if (paths.length > 1 && allowBatch) {
+        addBatchFiles(paths);
+      } else {
+        void selectAndProbeFile(paths[0]);
+      }
+    };
+    window.addEventListener("anedikit:native-drop", onNativeDrop);
+    return () => window.removeEventListener("anedikit:native-drop", onNativeDrop);
+  }, [allowBatch, addBatchFiles, selectAndProbeFile, isRunning]);
 
   const handlePickSingle = async () => {
     const picked = await tauriApi.pickFile(filterMode);
-    if (picked) await loadFile(picked);
+    if (picked) await selectAndProbeFile(picked);
   };
 
   const handleAddBatch = async () => {
@@ -108,7 +109,7 @@ export const MediaInputCard = memo(function MediaInputCard({
             e.preventDefault();
             setDragging(false);
             const file = e.dataTransfer.files?.[0] as (File & { path?: string }) | undefined;
-            if (file?.path) void loadFile(file.path);
+            if (file?.path) void selectAndProbeFile(file.path);
           }}
           className={cn(
             "flex flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed px-4 py-7 text-center transition-colors hover:border-primary/60 hover:bg-accent/30",
@@ -133,11 +134,9 @@ export const MediaInputCard = memo(function MediaInputCard({
             variant="ghost"
             size="icon-xs"
             disabled={isRunning}
-            onClick={() => {
-              setInputFile("");
-              setMediaInfo(null);
-            }}
+            onClick={clearInputFile}
             title="Clear input file"
+            aria-label="Clear input file"
           >
             <RiCloseLine />
           </Button>
@@ -178,6 +177,10 @@ export const MediaInputCard = memo(function MediaInputCard({
           <Skeleton className="h-5 w-20" />
           <Skeleton className="h-5 w-14" />
         </div>
+      ) : probeError ? (
+        <span className="text-[11px] text-destructive">
+          Media probe failed: {probeError}
+        </span>
       ) : (
         mediaInfo && (
           <div className="flex flex-wrap items-center gap-1.5">

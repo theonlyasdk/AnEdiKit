@@ -1,9 +1,9 @@
 use crate::models::{FinishPayload, LogPayload, ProgressPayload};
 use crate::tools::find_binary;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
@@ -31,24 +31,26 @@ static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 /// and are the only ones affected by user cancellation; background helper
 /// tasks never register, so they can neither be killed by Cancel nor disturb
 /// main-job state.
-fn register_job(foreground: bool) -> (u64, Arc<AtomicBool>) {
+fn register_job_exclusive(foreground: bool) -> Result<(u64, Arc<AtomicBool>), String> {
+    let mut jobs = RUNNING_JOBS.lock().unwrap();
+    let mut fg = FOREGROUND_JOB.lock().unwrap();
+    if foreground && fg.is_some() {
+        return Err("A foreground job is already running. Cancel it before starting another.".into());
+    }
     let id = NEXT_JOB_ID.fetch_add(1, Ordering::SeqCst);
     let cancelled = Arc::new(AtomicBool::new(false));
-    {
-        let mut jobs = RUNNING_JOBS.lock().unwrap();
-        jobs.insert(
-            id,
-            JobState {
-                pid: None,
-                foreground,
-                cancelled: cancelled.clone(),
-            },
-        );
-        if foreground {
-            *FOREGROUND_JOB.lock().unwrap() = Some(id);
-        }
+    jobs.insert(
+        id,
+        JobState {
+            pid: None,
+            foreground,
+            cancelled: cancelled.clone(),
+        },
+    );
+    if foreground {
+        *fg = Some(id);
     }
-    (id, cancelled)
+    Ok((id, cancelled))
 }
 
 fn set_job_pid(id: u64, pid: u32) {
@@ -377,6 +379,7 @@ fn run_ffmpeg_process(
     ffmpeg_bin: &str,
     args: &[String],
     job_id: u64,
+    job_key: &str,
     job_cancelled: &Arc<AtomicBool>,
     dur_state: &Arc<Mutex<f64>>,
     had_hw_failure: &Arc<AtomicBool>,
@@ -399,6 +402,7 @@ fn run_ffmpeg_process(
 
     let app_out = app.clone();
     let cancel_out = job_cancelled.clone();
+    let job_key_out = job_key.to_string();
     let out_handle = std::thread::spawn(move || {
         if let Some(out) = stdout {
             let cancel_line = cancel_out.clone();
@@ -406,7 +410,10 @@ fn run_ffmpeg_process(
                 if cancel_line.load(Ordering::SeqCst) {
                     return;
                 }
-                let _ = app_out.emit("ffmpeg-log", LogPayload { line });
+                let _ = app_out.emit("ffmpeg-log", LogPayload {
+                    job_id: Some(job_key_out.clone()),
+                    line,
+                });
             });
         }
     });
@@ -415,6 +422,7 @@ fn run_ffmpeg_process(
     let cancel_err = job_cancelled.clone();
     let dur_clone = dur_state.clone();
     let hw_fail = had_hw_failure.clone();
+    let job_key_err = job_key.to_string();
 
     let err_handle = std::thread::spawn(move || {
         if let Some(err) = stderr {
@@ -463,6 +471,7 @@ fn run_ffmpeg_process(
                     let _ = app_err.emit(
                         "ffmpeg-progress",
                         ProgressPayload {
+                            job_id: Some(job_key_err.clone()),
                             time: time_str,
                             eta: eta_str,
                             fps,
@@ -476,7 +485,10 @@ fn run_ffmpeg_process(
                     );
                 }
 
-                let _ = app_err.emit("ffmpeg-log", LogPayload { line });
+                let _ = app_err.emit("ffmpeg-log", LogPayload {
+                    job_id: Some(job_key_err.clone()),
+                    line,
+                });
             });
         }
     });
@@ -494,19 +506,34 @@ pub fn execute_ffmpeg(
     app: tauri::AppHandle,
     args: Vec<String>,
     total_duration: Option<f64>,
-) -> Result<(), String> {
-    let (job_id, job_cancelled) = register_job(true);
+    duration_seconds: Option<f64>,
+    ffmpeg_path: Option<String>,
+    job_id: Option<String>,
+    cleanup_paths: Option<Vec<String>>,
+) -> Result<String, String> {
+    let (internal_id, job_cancelled) = register_job_exclusive(true)?;
+    let job_key = job_id.unwrap_or_else(|| internal_id.to_string());
+    let job_key_ret = job_key.clone();
 
     std::thread::spawn(move || {
-        let ffmpeg_bin = find_binary("ffmpeg");
-        let dur_state = Arc::new(Mutex::new(total_duration.unwrap_or(0.0)));
+        let ffmpeg_bin = ffmpeg_path
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty() && p != "ffmpeg (System PATH)")
+            .unwrap_or_else(|| find_binary("ffmpeg"));
+        let dur_hint = duration_seconds.or(total_duration).unwrap_or(0.0);
+        let dur_state = Arc::new(Mutex::new(dur_hint));
         let had_hw_failure = Arc::new(AtomicBool::new(false));
+        let inferred_output = args
+            .last()
+            .filter(|s| !s.starts_with('-') && *s != "pipe:1" && !s.is_empty())
+            .cloned();
 
         let mut status = run_ffmpeg_process(
             &app,
             &ffmpeg_bin,
             &args,
-            job_id,
+            internal_id,
+            &job_key,
             &job_cancelled,
             &dur_state,
             &had_hw_failure,
@@ -523,6 +550,7 @@ pub fn execute_ffmpeg(
             let _ = app.emit(
                 "ffmpeg-log",
                 LogPayload {
+                    job_id: Some(job_key.clone()),
                     line: "[AnEdiKit] Hardware encoder initialization failed. Automatically falling back to CPU software encoding (libx264/libx265)...".to_string(),
                 },
             );
@@ -532,7 +560,8 @@ pub fn execute_ffmpeg(
                 &app,
                 &ffmpeg_bin,
                 &fallback_args,
-                job_id,
+                internal_id,
+                &job_key,
                 &job_cancelled,
                 &dur_state,
                 &dummy_hw_fail,
@@ -540,16 +569,24 @@ pub fn execute_ffmpeg(
             used_fallback = true;
         }
 
-        finish_job(job_id);
+        if let Some(paths) = cleanup_paths {
+            for p in paths {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+
+        finish_job(internal_id);
 
         let final_cancelled = job_cancelled.load(Ordering::SeqCst);
         match status {
             Ok(s) => {
                 let code = s.code().unwrap_or(0);
+                let ok = !final_cancelled && s.success();
                 let _ = app.emit(
                     "ffmpeg-finished",
                     FinishPayload {
-                        success: !final_cancelled && s.success(),
+                        job_id: Some(job_key.clone()),
+                        success: ok,
                         exit_code: if final_cancelled { -999 } else { code },
                         message: if final_cancelled {
                             "Operation cancelled by user".into()
@@ -562,6 +599,9 @@ pub fn execute_ffmpeg(
                         } else {
                             format!("ffmpeg exited with code {}", code)
                         },
+                        output_path: if ok { inferred_output } else { None },
+                        cancelled: final_cancelled,
+                        result_json: None,
                     },
                 );
             }
@@ -569,39 +609,82 @@ pub fn execute_ffmpeg(
                 let _ = app.emit(
                     "ffmpeg-finished",
                     FinishPayload {
+                        job_id: Some(job_key.clone()),
                         success: false,
                         exit_code: -1,
                         message: e,
+                        output_path: None,
+                        cancelled: final_cancelled,
+                        result_json: None,
                     },
                 );
             }
         }
     });
 
-    Ok(())
+    Ok(job_key_ret)
 }
 
 #[tauri::command]
-pub fn execute_ytdlp(app: tauri::AppHandle, args: Vec<String>) -> Result<(), String> {
-    let (job_id, job_cancelled) = register_job(true);
+pub fn execute_ytdlp(
+    app: tauri::AppHandle,
+    args: Vec<String>,
+    job_id: Option<String>,
+) -> Result<String, String> {
+    let (internal_id, job_cancelled) = register_job_exclusive(true)?;
+    let job_key = job_id.unwrap_or_else(|| internal_id.to_string());
+    let job_key_ret = job_key.clone();
 
     std::thread::spawn(move || {
         let ytdlp_bin = find_binary("yt-dlp");
         let ffmpeg_bin = find_binary("ffmpeg");
         let mut final_args = args.clone();
+        crate::tools::resolve_ytdlp_cookie_args(&mut final_args);
 
-        // Ensure yt-dlp uses our resolved ffmpeg directory
+        let is_playlist = final_args.iter().any(|a| a == "--yes-playlist");
+        let ignore_errors = final_args
+            .iter()
+            .any(|a| a == "-i" || a == "--ignore-errors");
+        let skip_download = final_args.iter().any(|a| a == "--skip-download");
+
+        // Ensure parent directory exists for --download-archive if supplied.
+        for pair in final_args.windows(2) {
+            if pair[0] == "--download-archive" {
+                if let Some(parent) = std::path::Path::new(&pair[1]).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                break;
+            }
+        }
+
         if let Some(p) = std::path::Path::new(&ffmpeg_bin).parent() {
             final_args.push("--ffmpeg-location".to_string());
             final_args.push(p.to_string_lossy().to_string());
         }
 
-        // Print final destination path after files are merged/moved so runner.js
-        // can offer a direct "Open file" action on success.
+        if !final_args.iter().any(|a| a == "--no-quiet") {
+            final_args.push("--no-quiet".to_string());
+        }
+        if !final_args.iter().any(|a| a == "--newline") {
+            final_args.push("--newline".to_string());
+        }
+        if !skip_download && !final_args.iter().any(|a| a == "--no-simulate") {
+            final_args.push("--no-simulate".to_string());
+        }
+        if is_playlist && !skip_download {
+            final_args.push("--print".to_string());
+            final_args.push(
+                "pre_process:ANEDIKIT_ITEM:%(playlist_index|NA)s|%(id)s|%(title)s".to_string(),
+            );
+        }
+
         final_args.push("--print".to_string());
         final_args.push("after_move:filepath:%(filepath)s".to_string());
 
         let mut child_cmd = Command::new(&ytdlp_bin);
+        crate::tools::configure_ytdlp_env(&mut child_cmd);
         child_cmd.args(&final_args);
         child_cmd.stdout(Stdio::piped());
         child_cmd.stderr(Stdio::piped());
@@ -612,20 +695,24 @@ pub fn execute_ytdlp(app: tauri::AppHandle, args: Vec<String>) -> Result<(), Str
         let mut child = match child_cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                finish_job(job_id);
+                finish_job(internal_id);
                 let _ = app.emit(
                     "ffmpeg-finished",
                     FinishPayload {
+                        job_id: Some(job_key.clone()),
                         success: false,
                         exit_code: -1,
                         message: format!("Failed to spawn yt-dlp: {}", e),
+                        output_path: None,
+                        cancelled: false,
+                        result_json: None,
                     },
                 );
                 return;
             }
         };
 
-        set_job_pid(job_id, child.id());
+        set_job_pid(internal_id, child.id());
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -635,10 +722,26 @@ pub fn execute_ytdlp(app: tauri::AppHandle, args: Vec<String>) -> Result<(), Str
         let playlist_item_state = Arc::new(Mutex::new(None::<u32>));
         let playlist_total_state = Arc::new(Mutex::new(None::<u32>));
         let current_title_state = Arc::new(Mutex::new(None::<String>));
+        let final_filepath_state = Arc::new(Mutex::new(None::<String>));
+        let downloaded_count = Arc::new(AtomicU32::new(0));
+        let skipped_count = Arc::new(AtomicU32::new(0));
+        let failed_count = Arc::new(AtomicU32::new(0));
+        let playlist_finished = Arc::new(AtomicBool::new(false));
+        let current_item_key = Arc::new(Mutex::new(None::<String>));
+        let item_outcomes = Arc::new(Mutex::new(HashMap::<String, &'static str>::new()));
+        let seen_error_ids = Arc::new(Mutex::new(HashSet::<String>::new()));
 
         let pi_clone = playlist_item_state.clone();
         let pt_clone = playlist_total_state.clone();
         let ct_clone = current_title_state.clone();
+        let fp_clone = final_filepath_state.clone();
+        let dl_clone = downloaded_count.clone();
+        let sk_clone = skipped_count.clone();
+        let fl_clone = failed_count.clone();
+        let pf_clone = playlist_finished.clone();
+        let cik_out = current_item_key.clone();
+        let io_out = item_outcomes.clone();
+        let job_key_out = job_key.clone();
 
         let out_handle = std::thread::spawn(move || {
             if let Some(out) = stdout {
@@ -648,7 +751,21 @@ pub fn execute_ytdlp(app: tauri::AppHandle, args: Vec<String>) -> Result<(), Str
                         return;
                     }
 
-                    // 1. Parse downloading item tag e.g. [download] Downloading item 1 of 5
+                    if line.contains("Downloading ") && line.contains(" items of ") {
+                        if let Some(idx) = line.find("Downloading ") {
+                            let sub = &line[idx + 12..];
+                            let parts: Vec<&str> = sub.split_whitespace().collect();
+                            if parts.len() >= 4 && parts[1] == "items" && parts[2] == "of" {
+                                if let Ok(tot) = parts[0].parse::<u32>() {
+                                    let mut pt = pt_clone.lock().unwrap();
+                                    if pt.is_none() {
+                                        *pt = Some(tot);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if line.contains("Downloading item ") {
                         if let Some(idx) = line.find("Downloading item ") {
                             let sub = &line[idx + 17..];
@@ -659,12 +776,108 @@ pub fn execute_ytdlp(app: tauri::AppHandle, args: Vec<String>) -> Result<(), Str
                                 {
                                     *pi_clone.lock().unwrap() = Some(cur);
                                     *pt_clone.lock().unwrap() = Some(tot);
+                                    *cik_out.lock().unwrap() = Some(format!("pos:{}", cur));
+                                    let title = ct_clone.lock().unwrap().clone();
+                                    let display_pct = if tot > 0 {
+                                        let c = cur.max(1).min(tot);
+                                        (((c - 1) as f32 / tot as f32) * 100.0).clamp(0.0, 100.0)
+                                            as u32
+                                    } else {
+                                        0
+                                    };
+                                    let _ = app_out.emit(
+                                        "ffmpeg-progress",
+                                        ProgressPayload {
+                                            job_id: Some(job_key_out.clone()),
+                                            time: format!("Item {} of {}", cur, tot),
+                                            eta: None,
+                                            fps: "--".into(),
+                                            speed: "--".into(),
+                                            bitrate: "--".into(),
+                                            pct: display_pct,
+                                            playlist_item: Some(cur),
+                                            playlist_total: Some(tot),
+                                            current_item_title: title,
+                                        },
+                                    );
                                 }
                             }
                         }
                     }
 
-                    // 2. Parse destination filename from Destination: or ExtractAudio Destination:
+                    if let Some(rest) = line.strip_prefix("ANEDIKIT_ITEM:") {
+                        let mut parts = rest.splitn(3, '|');
+                        let _pl_idx = parts.next();
+                        let vid_id = parts.next().unwrap_or("").trim();
+                        let title = parts.next().unwrap_or("").trim();
+                        if !title.is_empty() && title != "NA" {
+                            *ct_clone.lock().unwrap() = Some(title.to_string());
+                        }
+                        if !vid_id.is_empty() && vid_id != "NA" {
+                            let mut cik = cik_out.lock().unwrap();
+                            if cik.is_none() {
+                                *cik = Some(format!("id:{}", vid_id));
+                            }
+                        }
+                    }
+
+                    if line.contains("has already been recorded in the archive") {
+                        let arch_key = line
+                            .strip_prefix("[download]")
+                            .and_then(|s| s.trim().split(':').next())
+                            .map(|id| format!("arch:{}", id.trim()))
+                            .unwrap_or_else(|| format!("arch_line:{}", sk_clone.load(Ordering::SeqCst)));
+                        let mut outcomes = io_out.lock().unwrap();
+                        if !outcomes.contains_key(&arch_key) {
+                            outcomes.insert(arch_key, "skipped");
+                            let sk = sk_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                            let dl = dl_clone.load(Ordering::SeqCst);
+                            let fl = fl_clone.load(Ordering::SeqCst);
+                            let processed = dl + sk + fl;
+                            let tot_items = *pt_clone.lock().unwrap();
+                            let pct = if let Some(tot) = tot_items {
+                                if tot > 0 {
+                                    ((processed as f32 / tot as f32) * 100.0).clamp(0.0, 100.0)
+                                        as u32
+                                } else {
+                                    0
+                                }
+                            } else {
+                                0
+                            };
+                            let _ = app_out.emit(
+                                "ffmpeg-progress",
+                                ProgressPayload {
+                                    job_id: Some(job_key_out.clone()),
+                                    time: format!("Skipped ({} archived)", sk),
+                                    eta: None,
+                                    fps: "--".into(),
+                                    speed: "--".into(),
+                                    bitrate: "--".into(),
+                                    pct,
+                                    playlist_item: Some(processed.min(tot_items.unwrap_or(processed))),
+                                    playlist_total: tot_items,
+                                    current_item_title: None,
+                                },
+                            );
+                        }
+                    } else if line.contains("has already been downloaded") {
+                        let cur_key = cik_out
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| format!("disk:{}", sk_clone.load(Ordering::SeqCst)));
+                        let mut outcomes = io_out.lock().unwrap();
+                        if !outcomes.contains_key(&cur_key) {
+                            outcomes.insert(cur_key, "skipped");
+                            sk_clone.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+
+                    if line.contains("Finished downloading playlist:") {
+                        pf_clone.store(true, Ordering::SeqCst);
+                    }
+
                     if line.contains("Destination:") {
                         if let Some(idx) = line.find("Destination:") {
                             let path_str = line[idx + 12..].trim();
@@ -675,18 +888,27 @@ pub fn execute_ytdlp(app: tauri::AppHandle, args: Vec<String>) -> Result<(), Str
                         }
                     }
 
-                    // 3. Parse title / destination from filepath: printed after_move
                     if line.starts_with("filepath:") {
                         let path_str = line[9..].trim();
                         if path_str != "NA" && !path_str.is_empty() {
+                            *fp_clone.lock().unwrap() = Some(path_str.to_string());
                             if let Some(fname) = std::path::Path::new(path_str).file_name() {
                                 *ct_clone.lock().unwrap() =
                                     Some(fname.to_string_lossy().to_string());
                             }
+                            let cur_key = cik_out
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .unwrap_or_else(|| format!("fp:{}", path_str));
+                            let mut outcomes = io_out.lock().unwrap();
+                            if !outcomes.contains_key(&cur_key) {
+                                outcomes.insert(cur_key, "downloaded");
+                                dl_clone.fetch_add(1, Ordering::SeqCst);
+                            }
                         }
                     }
 
-                    // 4. Parse yt-dlp progress: [download]  45.2% of 120.5MiB at 4.5MiB/s ETA 00:15
                     if line.contains("[download]") && line.contains('%') {
                         let parts: Vec<&str> = line.split_whitespace().collect();
                         let mut item_pct: u32 = 0;
@@ -712,7 +934,6 @@ pub fn execute_ytdlp(app: tauri::AppHandle, args: Vec<String>) -> Result<(), Str
                         let tot_items = *pt_clone.lock().unwrap();
                         let title = ct_clone.lock().unwrap().clone();
 
-                        // Compute overall progress across entire playlist when item/total are known
                         let display_pct = if let (Some(cur), Some(tot)) = (cur_item, tot_items) {
                             if tot > 0 {
                                 let c = cur.max(1).min(tot);
@@ -729,6 +950,7 @@ pub fn execute_ytdlp(app: tauri::AppHandle, args: Vec<String>) -> Result<(), Str
                         let _ = app_out.emit(
                             "ffmpeg-progress",
                             ProgressPayload {
+                                job_id: Some(job_key_out.clone()),
                                 time: format!("Size: {}", size_str),
                                 eta,
                                 fps: "--".into(),
@@ -742,13 +964,21 @@ pub fn execute_ytdlp(app: tauri::AppHandle, args: Vec<String>) -> Result<(), Str
                         );
                     }
 
-                    let _ = app_out.emit("ffmpeg-log", LogPayload { line });
+                    let _ = app_out.emit("ffmpeg-log", LogPayload {
+                        job_id: Some(job_key_out.clone()),
+                        line,
+                    });
                 });
             }
         });
 
         let app_err = app.clone();
         let cancel_err = job_cancelled.clone();
+        let job_key_err = job_key.clone();
+        let fl_err = failed_count.clone();
+        let cik_err = current_item_key.clone();
+        let io_err = item_outcomes.clone();
+        let seen_err = seen_error_ids.clone();
         let err_handle = std::thread::spawn(move || {
             if let Some(err) = stderr {
                 let cancel_line = cancel_err.clone();
@@ -756,7 +986,39 @@ pub fn execute_ytdlp(app: tauri::AppHandle, args: Vec<String>) -> Result<(), Str
                     if cancel_line.load(Ordering::SeqCst) {
                         return;
                     }
-                    let _ = app_err.emit("ffmpeg-log", LogPayload { line });
+                    if is_playlist && line.trim_start().starts_with("ERROR:") {
+                        let cur_key = cik_err.lock().unwrap().clone();
+                        let err_id = line
+                            .split(']')
+                            .nth(1)
+                            .and_then(|rest| rest.trim().split(':').next())
+                            .map(|id| id.trim().to_string())
+                            .filter(|id| !id.is_empty());
+
+                        let count_key = if let Some(ref k) = cur_key {
+                            let outcomes = io_err.lock().unwrap();
+                            if outcomes.contains_key(k) {
+                                err_id.map(|id| format!("err:{}", id))
+                            } else {
+                                Some(k.clone())
+                            }
+                        } else {
+                            err_id.map(|id| format!("err:{}", id))
+                        };
+
+                        if let Some(k) = count_key {
+                            let mut outcomes = io_err.lock().unwrap();
+                            let mut seen = seen_err.lock().unwrap();
+                            if !outcomes.contains_key(&k) && seen.insert(k.clone()) {
+                                outcomes.insert(k, "failed");
+                                fl_err.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    let _ = app_err.emit("ffmpeg-log", LogPayload {
+                        job_id: Some(job_key_err.clone()),
+                        line,
+                    });
                 });
             }
         });
@@ -765,24 +1027,63 @@ pub fn execute_ytdlp(app: tauri::AppHandle, args: Vec<String>) -> Result<(), Str
         let _ = out_handle.join();
         let _ = err_handle.join();
 
-        finish_job(job_id);
+        finish_job(internal_id);
 
         let was_cancelled = job_cancelled.load(Ordering::SeqCst);
+        let output_path = final_filepath_state.lock().unwrap().clone();
+        let dl = downloaded_count.load(Ordering::SeqCst);
+        let sk = skipped_count.load(Ordering::SeqCst);
+        let fl = failed_count.load(Ordering::SeqCst);
+        let pl_done = playlist_finished.load(Ordering::SeqCst);
+
         match status {
             Ok(s) => {
                 let code = s.code().unwrap_or(0);
+                let partial_ok = !was_cancelled
+                    && is_playlist
+                    && ignore_errors
+                    && !s.success()
+                    && (dl + sk > 0 || pl_done);
+                let ok = !was_cancelled && (s.success() || partial_ok);
+                let message = if was_cancelled {
+                    "Download cancelled by user".into()
+                } else if is_playlist && ok {
+                    if fl > 0 {
+                        format!(
+                            "Playlist finished: {} downloaded, {} skipped, {} failed",
+                            dl, sk, fl
+                        )
+                    } else {
+                        format!("Playlist complete: {} downloaded, {} skipped", dl, sk)
+                    }
+                } else if s.success() {
+                    "Download completed successfully".into()
+                } else {
+                    format!("yt-dlp exited with code {}", code)
+                };
+                let result_json = if is_playlist {
+                    Some(
+                        serde_json::json!({
+                            "downloaded": dl,
+                            "skipped": sk,
+                            "failed": fl,
+                            "partial": partial_ok,
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    None
+                };
                 let _ = app.emit(
                     "ffmpeg-finished",
                     FinishPayload {
-                        success: !was_cancelled && s.success(),
+                        job_id: Some(job_key.clone()),
+                        success: ok,
                         exit_code: if was_cancelled { -999 } else { code },
-                        message: if was_cancelled {
-                            "Download cancelled by user".into()
-                        } else if s.success() {
-                            "Download completed successfully".into()
-                        } else {
-                            format!("yt-dlp exited with code {}", code)
-                        },
+                        message,
+                        output_path: if ok { output_path } else { None },
+                        cancelled: was_cancelled,
+                        result_json,
                     },
                 );
             }
@@ -790,16 +1091,20 @@ pub fn execute_ytdlp(app: tauri::AppHandle, args: Vec<String>) -> Result<(), Str
                 let _ = app.emit(
                     "ffmpeg-finished",
                     FinishPayload {
+                        job_id: Some(job_key.clone()),
                         success: false,
                         exit_code: -1,
                         message: format!("Failed to wait for yt-dlp: {}", e),
+                        output_path: None,
+                        cancelled: was_cancelled,
+                        result_json: None,
                     },
                 );
             }
         }
     });
 
-    Ok(())
+    Ok(job_key_ret)
 }
 
 fn clean_script_path(p: std::path::PathBuf) -> std::path::PathBuf {
@@ -906,16 +1211,37 @@ fn find_pdf_tools_script(app: &tauri::AppHandle) -> std::path::PathBuf {
     find_python_script(app, "pdf_tools.py")
 }
 
-#[tauri::command]
-pub fn render_pdf_pages(app: tauri::AppHandle, file_path: String) -> Result<Vec<String>, String> {
-    let script = find_pdf_tools_script(&app);
-    if !script.is_file() { return Err(format!("PDF worker not found. Checked packaged resources and {}", script.display())); }
+fn run_pdf_preview_worker(
+    app: &tauri::AppHandle,
+    file_path: &str,
+    start_page: Option<usize>,
+    end_page: Option<usize>,
+    scale: Option<f32>,
+) -> Result<Vec<String>, String> {
+    let script = find_pdf_tools_script(app);
+    if !script.is_file() {
+        return Err(format!("PDF worker not found. Checked packaged resources and {}", script.display()));
+    }
     let python = find_binary("python");
     let mut command = Command::new(python);
     if let Some(parent) = script.parent() {
         command.current_dir(parent);
     }
-    command.args([script.to_string_lossy().as_ref(), "--preview", &file_path]);
+    let script_str = script.to_string_lossy().to_string();
+    let mut cmd_args = vec![script_str, "--preview".to_string(), file_path.to_string()];
+    if let Some(s) = start_page {
+        cmd_args.push("--start".to_string());
+        cmd_args.push(s.to_string());
+    }
+    if let Some(e) = end_page {
+        cmd_args.push("--end".to_string());
+        cmd_args.push(e.to_string());
+    }
+    if let Some(sc) = scale {
+        cmd_args.push("--scale".to_string());
+        cmd_args.push(sc.to_string());
+    }
+    command.args(&cmd_args);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
     let output = command.output().map_err(|error| format!("Unable to start PDF preview worker: {error}"))?;
@@ -932,21 +1258,47 @@ pub fn render_pdf_pages(app: tauri::AppHandle, file_path: String) -> Result<Vec<
 }
 
 #[tauri::command]
-pub fn get_pdf_info(app: tauri::AppHandle, file_path: String) -> Result<serde_json::Value, String> {
-    let script = find_pdf_tools_script(&app);
-    if !script.is_file() { return Err(format!("PDF worker not found: {}", script.display())); }
-    let mut command = Command::new(find_binary("python"));
-    if let Some(parent) = script.parent() {
-        command.current_dir(parent);
-    }
-    command.args([script.to_string_lossy().as_ref(), "--info", &file_path]);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
-    let output = command.output().map_err(|error| format!("Unable to start PDF information worker: {error}"))?;
-    if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).trim().to_string()); }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout.lines().rev().find(|line| line.trim_start().starts_with('{')).unwrap_or("");
-    serde_json::from_str(line).map_err(|error| format!("Invalid PDF information response: {error}"))
+pub async fn render_pdf_pages(app: tauri::AppHandle, file_path: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || run_pdf_preview_worker(&app, &file_path, None, None, None))
+        .await
+        .map_err(|e| format!("PDF preview task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn render_pdf_page_range(
+    app: tauri::AppHandle,
+    file_path: String,
+    start_page: usize,
+    end_page: usize,
+    scale: Option<f32>,
+) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_pdf_preview_worker(&app, &file_path, Some(start_page), Some(end_page), scale)
+    })
+    .await
+    .map_err(|e| format!("PDF range preview task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_pdf_info(app: tauri::AppHandle, file_path: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let script = find_pdf_tools_script(&app);
+        if !script.is_file() { return Err(format!("PDF worker not found: {}", script.display())); }
+        let mut command = Command::new(find_binary("python"));
+        if let Some(parent) = script.parent() {
+            command.current_dir(parent);
+        }
+        command.args([script.to_string_lossy().as_ref(), "--info", &file_path]);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let output = command.output().map_err(|error| format!("Unable to start PDF information worker: {error}"))?;
+        if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).trim().to_string()); }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout.lines().rev().find(|line| line.trim_start().starts_with('{')).unwrap_or("");
+        serde_json::from_str(line).map_err(|error| format!("Invalid PDF information response: {error}"))
+    })
+    .await
+    .map_err(|e| format!("PDF info task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -967,8 +1319,15 @@ pub fn install_pdf_dependencies() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn execute_image_ai(app: tauri::AppHandle, task: String, params: String) -> Result<(), String> {
-    let (job_id, job_cancelled) = register_job(true);
+pub fn execute_image_ai(
+    app: tauri::AppHandle,
+    task: String,
+    params: String,
+    job_id: Option<String>,
+) -> Result<String, String> {
+    let (internal_id, job_cancelled) = register_job_exclusive(true)?;
+    let job_key = job_id.unwrap_or_else(|| internal_id.to_string());
+    let job_key_ret = job_key.clone();
 
     std::thread::spawn(move || {
         let py_script = if task == "pdf_tool" { find_pdf_tools_script(&app) } else { find_image_ai_script(&app) };
@@ -983,22 +1342,30 @@ pub fn execute_image_ai(app: tauri::AppHandle, task: String, params: String) -> 
         }
 
         if py_bin == "python" {
-            finish_job(job_id);
+            finish_job(internal_id);
             let _ = app.emit("ffmpeg-finished", FinishPayload {
+                job_id: Some(job_key.clone()),
                 success: false,
                 exit_code: -1,
                 message: "Python not found in PATH. Install Python 3.10+ from python.org or via `winget install Python.Python.3.11` and restart AnEdiKit.".to_string(),
+                output_path: None,
+                cancelled: false,
+                result_json: None,
             });
             return;
         }
 
         if !py_script.is_file() {
-            finish_job(job_id);
+            finish_job(internal_id);
             let worker_label = if task == "pdf_tool" { "PDF worker" } else { "Image AI engine" };
             let _ = app.emit("ffmpeg-finished", FinishPayload {
+                job_id: Some(job_key.clone()),
                 success: false,
                 exit_code: -1,
                 message: format!("{} script not found: {}", worker_label, py_script.display()),
+                output_path: None,
+                cancelled: false,
+                result_json: None,
             });
             return;
         }
@@ -1023,26 +1390,33 @@ pub fn execute_image_ai(app: tauri::AppHandle, task: String, params: String) -> 
         let mut child = match child_cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                finish_job(job_id);
+                finish_job(internal_id);
                 let _ = app.emit(
                     "ffmpeg-finished",
                     FinishPayload {
+                        job_id: Some(job_key.clone()),
                         success: false,
                         exit_code: -1,
                         message: format!("Failed to spawn Python AI engine: {}", e),
+                        output_path: None,
+                        cancelled: false,
+                        result_json: None,
                     },
                 );
                 return;
             }
         };
 
-        set_job_pid(job_id, child.id());
+        set_job_pid(internal_id, child.id());
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
+        let last_result_state = Arc::new(Mutex::new(None::<String>));
         let app_out = app.clone();
         let cancel_out = job_cancelled.clone();
+        let res_out = last_result_state.clone();
+        let job_key_out = job_key.clone();
         let out_handle = std::thread::spawn(move || {
             if let Some(out) = stdout {
                 let cancel_line = cancel_out.clone();
@@ -1051,9 +1425,12 @@ pub fn execute_image_ai(app: tauri::AppHandle, task: String, params: String) -> 
                         return;
                     }
 
-                    // Parse JSON progress lines from python engine:
-                    // Python emits: ANEDIKIT_PROGRESS:{"type":"progress","pct":..,"msg":..,"speed":..,"eta":..,"bitrate":..}
-                    // Legacy fallback: bare JSON {"type":"progress",...}
+                    if let Some(idx) = line.find("ANEDIKIT_RESULT:") {
+                        let json_str = line[idx + "ANEDIKIT_RESULT:".len()..].trim().to_string();
+                        *res_out.lock().unwrap() = Some(json_str);
+                        return;
+                    }
+
                     let progress_json: Option<&str> = if let Some(idx) = line.find("ANEDIKIT_PROGRESS:") {
                         Some(line[idx + "ANEDIKIT_PROGRESS:".len()..].trim())
                     } else if line.starts_with('{') && line.contains("\"type\":\"progress\"") {
@@ -1071,6 +1448,7 @@ pub fn execute_image_ai(app: tauri::AppHandle, task: String, params: String) -> 
                             let _ = app_out.emit(
                                 "ffmpeg-progress",
                                 ProgressPayload {
+                                    job_id: Some(job_key_out.clone()),
                                     time: msg.to_string(),
                                     eta,
                                     fps: "--".into(),
@@ -1086,13 +1464,18 @@ pub fn execute_image_ai(app: tauri::AppHandle, task: String, params: String) -> 
                         }
                     }
 
-                    let _ = app_out.emit("ffmpeg-log", LogPayload { line });
+                    let _ = app_out.emit("ffmpeg-log", LogPayload {
+                        job_id: Some(job_key_out.clone()),
+                        line,
+                    });
                 });
             }
         });
 
         let app_err = app.clone();
         let cancel_err = job_cancelled.clone();
+        let res_err = last_result_state.clone();
+        let job_key_err = job_key.clone();
         let err_handle = std::thread::spawn(move || {
             if let Some(err) = stderr {
                 let cancel_line = cancel_err.clone();
@@ -1100,7 +1483,11 @@ pub fn execute_image_ai(app: tauri::AppHandle, task: String, params: String) -> 
                     if cancel_line.load(Ordering::SeqCst) {
                         return;
                     }
-                    // Also handle progress on stderr (some envs route Python stdout there)
+                    if let Some(idx) = line.find("ANEDIKIT_RESULT:") {
+                        let json_str = line[idx + "ANEDIKIT_RESULT:".len()..].trim().to_string();
+                        *res_err.lock().unwrap() = Some(json_str);
+                        return;
+                    }
                     let progress_json: Option<&str> = if let Some(idx) = line.find("ANEDIKIT_PROGRESS:") {
                         Some(line[idx + "ANEDIKIT_PROGRESS:".len()..].trim())
                     } else if line.starts_with('{') && line.contains("\"type\":\"progress\"") {
@@ -1118,6 +1505,7 @@ pub fn execute_image_ai(app: tauri::AppHandle, task: String, params: String) -> 
                             let _ = app_err.emit(
                                 "ffmpeg-progress",
                                 ProgressPayload {
+                                    job_id: Some(job_key_err.clone()),
                                     time: msg.to_string(),
                                     eta,
                                     fps: "--".into(),
@@ -1132,7 +1520,10 @@ pub fn execute_image_ai(app: tauri::AppHandle, task: String, params: String) -> 
                             return;
                         }
                     }
-                    let _ = app_err.emit("ffmpeg-log", LogPayload { line });
+                    let _ = app_err.emit("ffmpeg-log", LogPayload {
+                        job_id: Some(job_key_err.clone()),
+                        line,
+                    });
                 });
             }
         });
@@ -1141,24 +1532,53 @@ pub fn execute_image_ai(app: tauri::AppHandle, task: String, params: String) -> 
         let _ = out_handle.join();
         let _ = err_handle.join();
 
-        finish_job(job_id);
+        finish_job(internal_id);
 
         let was_cancelled = job_cancelled.load(Ordering::SeqCst);
+        let result_json = last_result_state.lock().unwrap().clone();
+        let parsed_result = result_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        let worker_output_path = parsed_result
+            .as_ref()
+            .and_then(|v| {
+                v.get("output_path")
+                    .or_else(|| v.get("output_dir"))
+                    .and_then(|p| p.as_str())
+                    .map(|s| s.to_string())
+            });
+        let worker_error = parsed_result
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string()));
+        let worker_success = parsed_result
+            .as_ref()
+            .and_then(|v| v.get("success").and_then(|b| b.as_bool()));
+
+        let default_label = if task == "pdf_tool" { "PDF task" } else { "Image AI task" };
+
         match status {
             Ok(s) => {
                 let code = s.code().unwrap_or(0);
+                let ok = !was_cancelled && s.success() && worker_success.unwrap_or(true);
+                let message = if was_cancelled {
+                    format!("{} cancelled by user", default_label)
+                } else if ok {
+                    format!("{} completed successfully", default_label)
+                } else if let Some(err_msg) = worker_error {
+                    err_msg
+                } else {
+                    format!("{} exited with code {}", default_label, code)
+                };
                 let _ = app.emit(
                     "ffmpeg-finished",
                     FinishPayload {
-                        success: !was_cancelled && s.success(),
+                        job_id: Some(job_key.clone()),
+                        success: ok,
                         exit_code: if was_cancelled { -999 } else { code },
-                        message: if was_cancelled {
-                            "Image AI task cancelled by user".into()
-                        } else if s.success() {
-                            "Image AI task completed successfully".into()
-                        } else {
-                            format!("Image AI engine exited with code {}", code)
-                        },
+                        message,
+                        output_path: if ok { worker_output_path } else { None },
+                        cancelled: was_cancelled,
+                        result_json,
                     },
                 );
             }
@@ -1166,16 +1586,20 @@ pub fn execute_image_ai(app: tauri::AppHandle, task: String, params: String) -> 
                 let _ = app.emit(
                     "ffmpeg-finished",
                     FinishPayload {
+                        job_id: Some(job_key.clone()),
                         success: false,
                         exit_code: -1,
-                        message: format!("Failed to wait for Image AI engine: {}", e),
+                        message: format!("Failed to wait for {}: {}", default_label, e),
+                        output_path: None,
+                        cancelled: was_cancelled,
+                        result_json,
                     },
                 );
             }
         }
     });
 
-    Ok(())
+    Ok(job_key_ret)
 }
 
 #[tauri::command]

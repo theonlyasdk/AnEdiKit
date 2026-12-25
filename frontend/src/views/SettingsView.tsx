@@ -1,10 +1,12 @@
 import { useState } from "react";
 import {
+  RiCloseLine,
   RiCpuLine,
   RiFolderLine,
   RiMoonLine,
   RiPaletteLine,
   RiRestartLine,
+  RiSearchLine,
   RiSunLine,
 } from "@remixicon/react";
 import { ThemeBuilderModal } from "@/components/modals/ThemeBuilderModal";
@@ -17,8 +19,10 @@ import {
   SelectField,
   SwitchField,
 } from "@/components/ui/FormControls";
+import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { SETTINGS_BROWSER_COOKIE_GROUPS } from "@/lib/browserCookies";
 import { tauriApi } from "@/lib/tauri";
 import {
   buildThemeFromPreset,
@@ -38,6 +42,49 @@ const SHORTCUTS = [
   { keys: "Click / Shift+Click", action: "Set Trim In / Out on Waveform" },
 ];
 
+type SettingsTab = "general" | "appearance" | "encoding" | "downloader" | "shortcuts";
+
+const TAB_LABELS: Record<SettingsTab, string> = {
+  general: "General",
+  appearance: "Appearance",
+  encoding: "Encoding & Hardware",
+  downloader: "Downloader",
+  shortcuts: "Shortcuts",
+};
+
+const SETTINGS_SEARCH_ITEMS: Array<{
+  tab: SettingsTab;
+  label: string;
+  description: string;
+  keywords?: string;
+}> = [
+  { tab: "general", label: "Default Output Directory", description: "Choose where exported files are saved.", keywords: "folder path output" },
+  { tab: "general", label: "Prompt Before Overwriting", description: "Warn when an output file already exists." },
+  { tab: "general", label: "Desktop Notifications", description: "Notify when background jobs finish." },
+  { tab: "general", label: "Inline Media Previews", description: "Show video, audio, and image previews." },
+  { tab: "general", label: "System Window Titlebar", description: "Use OS native window decorations." },
+  { tab: "general", label: "Enable User Kits Macro Engine", description: "Show custom JS GUI kits in sidebar." },
+  { tab: "general", label: "Auto-Paste Downloader URLs", description: "Automatically clean pasted links in yt-dlp." },
+  { tab: "general", label: "Auto-Update System Tools", description: "Automatically update installed FFmpeg, yt-dlp, and Deno binaries on startup.", keywords: "ffmpeg ytdlp deno tools update" },
+  { tab: "general", label: "Show Tool Descriptions", description: "Display subtitle descriptions below tool titles in the workspace header.", keywords: "header subtitle description" },
+  { tab: "appearance", label: "Theme Mode & Presets", description: "Switch between light/dark mode and color presets.", keywords: "color palette dark light" },
+  { tab: "appearance", label: "Theme Builder", description: "Customize accent colors, radius, and surface tokens." },
+  { tab: "appearance", label: "Acrylic Sidebar & Glass", description: "Enable Windows acrylic transparency on sidebar and overlays." },
+  { tab: "encoding", label: "Hardware Acceleration", description: "Select GPU encoder (NVENC, QSV, AMF, or Auto) and probe hardware.", keywords: "cuda nvenc qsv amf gpu" },
+  { tab: "encoding", label: "Default Video Codec", description: "Choose default video encoder such as H.264, H.265, or AV1." },
+  { tab: "encoding", label: "Default Audio Format", description: "Choose default audio codec and container." },
+  { tab: "downloader", label: "Browser Cookies", description: "Use browser cookies for authenticated downloads.", keywords: "yt-dlp login waterfox librewolf zen floorp vivaldi opera thorium" },
+  { tab: "downloader", label: "Filename Format Template", description: "Customize yt-dlp output filename template." },
+  { tab: "downloader", label: "SponsorBlock Removal", description: "Strip sponsor segments when supported." },
+  { tab: "downloader", label: "Auto-Clean YouTube URLs", description: "Strip tracking params like ?si= on paste." },
+  ...SHORTCUTS.map((s) => ({
+    tab: "shortcuts" as const,
+    label: s.action,
+    description: `Shortcut: ${s.keys}`,
+    keywords: s.keys,
+  })),
+];
+
 export function SettingsView() {
   const settings = useSettingsStore((s) => s.settings);
   const themeSettings = useSettingsStore((s) => s.theme);
@@ -49,6 +96,17 @@ export function SettingsView() {
   const [hwInfo, setHwInfo] = useState<HardwareInfo | null>(null);
   const [probingHw, setProbingHw] = useState(false);
   const [themeBuilderOpen, setThemeBuilderOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
+  const [searchQuery, setSearchQuery] = useState("");
+
+  const trimmedQuery = searchQuery.trim().toLowerCase();
+  const searchResults = trimmedQuery
+    ? SETTINGS_SEARCH_ITEMS.filter((item) =>
+        `${item.label} ${item.description} ${item.keywords ?? ""} ${TAB_LABELS[item.tab]}`
+          .toLowerCase()
+          .includes(trimmedQuery),
+      )
+    : [];
 
   const handlePickOutputDir = async () => {
     const dir = await tauriApi.pickFolder(settings.outputDir);
@@ -78,7 +136,66 @@ export function SettingsView() {
 
   return (
     <div className="flex flex-col gap-3">
-      <Tabs defaultValue="general">
+      <div className="relative">
+        <RiSearchLine className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+        <Input
+          type="search"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="Search settings..."
+          aria-label="Search settings"
+          className="pr-8 pl-8"
+        />
+        {searchQuery && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label="Clear settings search"
+            onClick={() => setSearchQuery("")}
+            className="absolute top-1/2 right-1.5 -translate-y-1/2"
+          >
+            <RiCloseLine className="size-3.5" />
+          </Button>
+        )}
+      </div>
+
+      {trimmedQuery ? (
+        <div className="flex flex-col gap-1.5 rounded-lg border bg-card p-2">
+          {searchResults.length > 0 ? (
+            searchResults.map((item) => (
+              <button
+                key={`${item.tab}-${item.label}`}
+                type="button"
+                onClick={() => {
+                  setActiveTab(item.tab);
+                  setSearchQuery("");
+                }}
+                className="flex items-center justify-between gap-3 rounded-md px-2.5 py-2 text-left transition-colors hover:bg-muted/60"
+              >
+                <div className="min-w-0">
+                  <div className="text-sm font-medium">{item.label}</div>
+                  <div className="truncate text-xs text-muted-foreground">
+                    {item.description}
+                  </div>
+                </div>
+                <Badge variant="secondary" className="shrink-0">
+                  {TAB_LABELS[item.tab]}
+                </Badge>
+              </button>
+            ))
+          ) : (
+            <div className="flex flex-col items-center gap-1.5 px-2.5 py-6 text-center text-xs text-muted-foreground">
+              <RiSearchLine className="size-5 opacity-50" />
+              <span>No settings match &ldquo;{searchQuery.trim()}&rdquo;.</span>
+            </div>
+          )}
+        </div>
+      ) : (
+        <Tabs
+          value={activeTab}
+          onValueChange={(value) => setActiveTab(value as SettingsTab)}
+        >
         <TabsList variant="line" className="w-full justify-start border-b">
           <TabsTrigger value="general">General</TabsTrigger>
           <TabsTrigger value="appearance">Appearance</TabsTrigger>
@@ -88,47 +205,45 @@ export function SettingsView() {
         </TabsList>
 
         <TabsContent value="general" className="flex flex-col gap-3 pt-3">
-          <div className="flex items-end gap-2">
-            <div className="flex-1">
-              <InputField
-                id="set-output-dir"
-                label="Default Output Directory"
-                value={settings.outputDir}
-                onChange={(v) => updateSettings({ outputDir: v })}
-              />
+          <div className="flex flex-col gap-1">
+            <div className="flex items-end gap-2">
+              <div className="flex-1">
+                <InputField
+                  id="set-output-dir"
+                  label="Default Output Directory"
+                  value={settings.outputDir}
+                  onChange={(v) => updateSettings({ outputDir: v })}
+                />
+              </div>
+              <Button variant="outline" size="default" onClick={handlePickOutputDir}>
+                <RiFolderLine data-icon="inline-start" />
+                Browse
+              </Button>
             </div>
-            <Button variant="outline" size="default" onClick={handlePickOutputDir}>
-              <RiFolderLine data-icon="inline-start" />
-              Browse
-            </Button>
           </div>
 
           <FieldGroup className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <SwitchField
               id="set-overwrite"
               label="Prompt Before Overwriting"
-              description="Warn when an output file already exists."
               checked={settings.promptOverwrite}
               onCheckedChange={(v) => updateSettings({ promptOverwrite: v })}
             />
             <SwitchField
               id="set-notify"
               label="Desktop Notifications"
-              description="Notify when background jobs finish."
               checked={settings.enableNotifications}
               onCheckedChange={(v) => updateSettings({ enableNotifications: v })}
             />
             <SwitchField
               id="set-preview"
               label="Inline Media Previews"
-              description="Show video, audio, and image previews."
               checked={settings.showMediaPreview}
               onCheckedChange={(v) => updateSettings({ showMediaPreview: v })}
             />
             <SwitchField
               id="set-sys-titlebar"
               label="System Window Titlebar"
-              description="Use OS native window decorations."
               checked={settings.useSystemTitlebar}
               onCheckedChange={(v) => {
                 updateSettings({ useSystemTitlebar: v });
@@ -138,16 +253,26 @@ export function SettingsView() {
             <SwitchField
               id="set-user-kits"
               label="Enable User Kits Macro Engine"
-              description="Show custom JS GUI kits in sidebar."
               checked={settings.enableUserKits}
               onCheckedChange={(v) => updateSettings({ enableUserKits: v })}
             />
             <SwitchField
               id="set-auto-paste"
               label="Auto-Paste Downloader URLs"
-              description="Automatically clean pasted links in yt-dlp."
               checked={settings.ytdlpAutoPaste}
               onCheckedChange={(v) => updateSettings({ ytdlpAutoPaste: v })}
+            />
+            <SwitchField
+              id="set-auto-update-tools"
+              label="Auto-Update System Tools"
+              checked={settings.autoUpdateTools}
+              onCheckedChange={(v) => updateSettings({ autoUpdateTools: v })}
+            />
+            <SwitchField
+              id="set-tool-descriptions"
+              label="Show Tool Descriptions"
+              checked={settings.showToolDescriptions}
+              onCheckedChange={(v) => updateSettings({ showToolDescriptions: v })}
             />
           </FieldGroup>
         </TabsContent>
@@ -266,7 +391,6 @@ export function SettingsView() {
           <SwitchField
             id="set-blur-toggle"
             label="Acrylic Sidebar & Glass"
-            description="Enable Windows acrylic transparency on sidebar and overlays."
             checked={themeSettings.blurEnabled}
             onCheckedChange={(v) => updateTheme({ blurEnabled: v })}
           />
@@ -349,13 +473,7 @@ export function SettingsView() {
                 label="Browser Cookies"
                 value={settings.ytdlpCookies}
                 onValueChange={(v) => updateSettings({ ytdlpCookies: v })}
-                options={[
-                  { value: "none", label: "None" },
-                  { value: "chrome", label: "Google Chrome" },
-                  { value: "edge", label: "Microsoft Edge" },
-                  { value: "firefox", label: "Mozilla Firefox" },
-                  { value: "brave", label: "Brave" },
-                ]}
+                groups={SETTINGS_BROWSER_COOKIE_GROUPS}
               />
               <InputField
                 id="set-ytdlp-fmt"
@@ -368,14 +486,12 @@ export function SettingsView() {
               <SwitchField
                 id="set-ytdlp-sb"
                 label="SponsorBlock Removal"
-                description="Strip sponsor segments when supported."
                 checked={settings.ytdlpSponsorblock}
                 onCheckedChange={(v) => updateSettings({ ytdlpSponsorblock: v })}
               />
               <SwitchField
                 id="set-ytdlp-fixurl"
                 label="Auto-Clean YouTube URLs"
-                description="Strip tracking params like ?si= on paste."
                 checked={settings.ytdlpAutoFixUrl}
                 onCheckedChange={(v) => updateSettings({ ytdlpAutoFixUrl: v })}
               />
@@ -399,6 +515,7 @@ export function SettingsView() {
           </div>
         </TabsContent>
       </Tabs>
+      )}
 
       <Separator />
       <div className="flex justify-end">

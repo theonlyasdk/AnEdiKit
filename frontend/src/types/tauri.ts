@@ -30,6 +30,7 @@ export interface AudioMetadataInfo {
 }
 
 export interface ProgressPayload {
+  job_id?: string | null;
   time: string;
   eta?: string | null;
   fps: string;
@@ -42,13 +43,27 @@ export interface ProgressPayload {
 }
 
 export interface LogPayload {
+  job_id?: string | null;
   line: string;
 }
 
 export interface FinishPayload {
+  job_id?: string | null;
   success: boolean;
   exit_code: number;
   message: string;
+  output_path?: string | null;
+  cancelled?: boolean;
+  result_json?: string | null;
+}
+
+export interface DefaultDirs {
+  home: string;
+  videos: string;
+  music: string;
+  pictures: string;
+  documents: string;
+  downloads: string;
 }
 
 export interface HardwareInfo {
@@ -71,6 +86,29 @@ export interface PlaylistVideo {
   url: string;
   duration?: number | null;
   duration_string?: string | null;
+}
+
+export interface YtdlpFormatEntry {
+  id: string;
+  ext: string;
+  resolution: string;
+  note: string;
+  is_storyboard: boolean;
+  is_video_only: boolean;
+  is_audio_only: boolean;
+}
+
+export interface YtdlpFormatsResult {
+  url: string;
+  formats: YtdlpFormatEntry[];
+  raw_output: string;
+  warnings: string[];
+  error?: string | null;
+}
+
+export interface YtdlpArchiveInfo {
+  count: number;
+  ids: string[];
 }
 
 export interface ToolDownloadProgressPayload {

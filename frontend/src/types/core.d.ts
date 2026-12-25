@@ -33,6 +33,10 @@ declare module "@core/commands.js" {
   export function isAudioPath(path: string): boolean;
   export function setDetectedHardware(hw: Record<string, unknown>): void;
   export function setCachedMediaProbe(path: string, info: Record<string, unknown>): void;
+  export function getCachedMediaProbe(path: string): Record<string, unknown> | null;
+  export function formatSecondsToTimestamp(seconds: number): string;
+  export function parseTimestampToSeconds(ts: string): number;
+  export function getPlaylistArchivePath(outDir: string, mode?: string): string;
 }
 
 declare module "@core/ytdlp_url.js" {

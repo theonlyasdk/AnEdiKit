@@ -4,7 +4,10 @@ import { useJobStore, type JobExecutor } from "@/stores/useJobStore";
 export function useJobExecutor(executor: JobExecutor) {
   const setExecutor = useJobStore((s) => s.setExecutor);
   const latestRef = useRef(executor);
-  latestRef.current = executor;
+
+  useEffect(() => {
+    latestRef.current = executor;
+  });
 
   useEffect(() => {
     setExecutor({

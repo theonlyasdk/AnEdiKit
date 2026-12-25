@@ -14,16 +14,19 @@ export const CommandPreviewBar = memo(function CommandPreviewBar({
   summaryParts = [],
 }: CommandPreviewBarProps) {
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const [showCli, setShowCli] = useState(true);
 
   const handleCopy = async () => {
     if (!commandText) return;
+    setCopyError(null);
     try {
       await navigator.clipboard.writeText(commandText);
       setCopied(true);
       setTimeout(() => setCopied(false), 1400);
     } catch {
-      // ignore clipboard errors
+      setCopyError("Clipboard unavailable");
+      setTimeout(() => setCopyError(null), 2400);
     }
   };
 
@@ -43,28 +46,28 @@ export const CommandPreviewBar = memo(function CommandPreviewBar({
         <div className="flex items-center gap-1.5">
           <Button
             variant={showCli ? "secondary" : "ghost"}
-            size="xs"
+            size="sm"
             onClick={() => setShowCli((s) => !s)}
           >
-            <RiCodeLine data-icon="inline-start" />
+            <RiCodeLine data-icon="inline-start" className="size-4" />
             {showCli ? "Hide CLI" : "View CLI"}
           </Button>
           <Button
             variant={copied ? "secondary" : "outline"}
-            size="xs"
+            size="sm"
             onClick={handleCopy}
             disabled={!commandText}
             title="Copy command to clipboard"
           >
             {copied ? (
               <>
-                <RiCheckLine data-icon="inline-start" />
+                <RiCheckLine data-icon="inline-start" className="size-4" />
                 Copied
               </>
             ) : (
               <>
-                <RiFileCopyLine data-icon="inline-start" />
-                Copy
+                <RiFileCopyLine data-icon="inline-start" className="size-4" />
+                {copyError ? copyError : "Copy"}
               </>
             )}
           </Button>

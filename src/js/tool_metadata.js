@@ -9,6 +9,11 @@ export const TOOL_METADATA = {
     desc: "Browse every AnEdiKit tool, grouped by section.",
     viewId: "all-tools-browser",
   },
+  media_presets: {
+    title: "Media Presets Hub",
+    desc: "Browse, search, import, export, and apply built-in or custom FFmpeg presets in one click.",
+    viewId: "view-media_presets",
+  },
   convert: {
     title: "Convert Video Formats",
     desc: "Convert between MP4, MKV, WebM, MOV, and AVI with codec, CRF quality, and resolution controls.",
@@ -178,6 +183,7 @@ export const TOOL_METADATA = {
 
 export const TOOL_ORDER = [
   "all_tools",
+  "media_presets",
   "ytdlp_audio",
   "ytdlp_video",
   "ytdlp_playlist",

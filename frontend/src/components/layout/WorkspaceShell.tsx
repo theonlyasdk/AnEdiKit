@@ -1,8 +1,10 @@
 import type { ReactNode } from "react";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { ExecuteBar } from "@/components/workspace/ExecuteBar";
+import { tauriApi } from "@/lib/tauri";
 import { useJobStore } from "@/stores/useJobStore";
 import { getToolMeta, useNavigationStore } from "@/stores/useNavigationStore";
+import { useSettingsStore } from "@/stores/useSettingsStore";
 
 interface WorkspaceShellProps {
   children: ReactNode;
@@ -10,12 +12,17 @@ interface WorkspaceShellProps {
 
 export function WorkspaceShell({ children }: WorkspaceShellProps) {
   const activeTool = useNavigationStore((s) => s.activeTool);
+  const showToolDescriptions = useSettingsStore(
+    (s) => s.settings.showToolDescriptions,
+  );
   const isRunning = useJobStore((s) => s.isRunning);
   const progressPct = useJobStore((s) => s.progress?.pct ?? 0);
   const executor = useJobStore((s) => s.executor);
+  const historyCount = useJobStore((s) => s.history.length);
   const meta = getToolMeta(activeTool);
 
   const pct = Math.min(100, Math.max(0, progressPct));
+  const showFooter = Boolean(executor || isRunning || historyCount > 0);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -24,13 +31,20 @@ export function WorkspaceShell({ children }: WorkspaceShellProps) {
           <h1 className="truncate font-heading text-base font-semibold tracking-tight">
             {meta.title}
           </h1>
-          {meta.desc && (
+          {showToolDescriptions && meta.desc && (
             <p className="truncate text-xs text-muted-foreground">{meta.desc}</p>
           )}
         </div>
 
         {isRunning && (
-          <div className="absolute inset-x-0 bottom-0 h-0.5 bg-primary/20">
+          <div
+            role="progressbar"
+            aria-label="Active job progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={pct > 0 ? pct : undefined}
+            className="absolute inset-x-0 bottom-0 h-0.5 bg-primary/20"
+          >
             <div
               className="h-full bg-primary transition-all duration-200 ease-out"
               style={{ width: `${pct}%` }}
@@ -45,15 +59,19 @@ export function WorkspaceShell({ children }: WorkspaceShellProps) {
         </div>
       </ScrollArea>
 
-      {executor && (
-        <div className="flex h-12 shrink-0 items-center border-t bg-background/90 px-4 backdrop-blur-md">
+      {showFooter && (
+        <div className="flex min-h-12 shrink-0 items-center border-t bg-background/90 px-4 py-1.5 backdrop-blur-md">
           <div className="w-full">
             <ExecuteBar
-              canExecute={executor.canExecute}
-              disabledReason={executor.disabledReason}
-              onExecute={executor.onExecute}
-              onCancel={executor.onCancel}
-              actionLabel={executor.actionLabel}
+              hasExecutor={Boolean(executor)}
+              canExecute={executor?.canExecute ?? false}
+              disabledReason={executor?.disabledReason}
+              onExecute={() => executor?.onExecute()}
+              onCancel={() => {
+                if (executor?.onCancel) executor.onCancel();
+                else tauriApi.cancelJob().catch(() => {});
+              }}
+              actionLabel={executor?.actionLabel}
             />
           </div>
         </div>

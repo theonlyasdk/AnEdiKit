@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { RiAddLine, RiCloseLine } from "@remixicon/react";
+import { RiAddLine, RiCloseLine, RiFolderOpenLine } from "@remixicon/react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { FieldGroup } from "@/components/ui/field";
 import {
@@ -21,7 +22,18 @@ import {
   type ToolPreset,
 } from "@/config/toolPresets";
 import { useJobExecutor } from "@/hooks/useJobExecutor";
-import { buildToolCommand } from "@/lib/commandAdapter";
+import {
+  applyOverwriteFlag,
+  buildToolCommand,
+  disambiguateDestination,
+  replaceDestinationArg,
+} from "@/lib/commandAdapter";
+import {
+  canAcquireForegroundJob,
+  checkOverwriteBeforeRun,
+  createJobId,
+  waitForJobFinish,
+} from "@/lib/jobRunner";
 import { getSmartOutputDirForTool } from "@/lib/smartOutputDir";
 import { tauriApi } from "@/lib/tauri";
 import { useJobStore } from "@/stores/useJobStore";
@@ -56,17 +68,39 @@ export function FfmpegToolView({ toolId }: FfmpegToolViewProps) {
   const startJob = useJobStore((s) => s.startJob);
   const clearLogs = useJobStore((s) => s.clearLogs);
 
-  const [customPresets, setCustomPresets] = useState<ToolPreset[]>(() =>
-    loadCustomPresets(toolId),
-  );
+  const [customPresetsState, setCustomPresetsState] = useState<{
+    toolId: string;
+    items: ToolPreset[];
+  }>(() => ({ toolId, items: loadCustomPresets(toolId) }));
+  const customPresets =
+    customPresetsState.toolId === toolId
+      ? customPresetsState.items
+      : loadCustomPresets(toolId);
 
   const defaults = useMemo(() => {
     const d: Record<string, string | number | boolean> = {};
     for (const f of schema?.fields ?? []) {
       d[f.id] = f.defaultValue;
     }
+    if (toolId === "convert" && settings.defVCodec) {
+      d["cvt-vcodec"] = settings.defVCodec;
+    } else if (
+      toolId === "compress" &&
+      settings.defVCodec &&
+      ["libx264", "libx265", "libvpx-vp9"].includes(settings.defVCodec)
+    ) {
+      d["comp-vcodec"] = settings.defVCodec;
+    } else if (toolId === "extract_audio" && settings.defAFmt) {
+      d["aud-format"] = settings.defAFmt;
+    } else if (
+      toolId === "compress_audio" &&
+      settings.defAFmt &&
+      ["opus", "mp3", "m4a"].includes(settings.defAFmt)
+    ) {
+      d["comp-aud-format"] = settings.defAFmt;
+    }
     return d;
-  }, [schema]);
+  }, [schema, toolId, settings.defVCodec, settings.defAFmt]);
 
   const params = useMemo(
     () => getToolParams(toolId, defaults),
@@ -74,12 +108,18 @@ export function FfmpegToolView({ toolId }: FfmpegToolViewProps) {
     [toolId, defaults, paramsByTool],
   );
 
+  const rawOutDir = outputDirByTool[toolId];
   const effectiveOutDir =
-    outputDirByTool[toolId] || getSmartOutputDirForTool(toolId, settings.outputDir);
+    rawOutDir !== undefined && rawOutDir.trim() !== ""
+      ? rawOutDir.trim()
+      : getSmartOutputDirForTool(toolId, settings.outputDir);
 
   const built = useMemo(
-    () => buildToolCommand(toolId, inputFile, effectiveOutDir, settings, params),
-    [toolId, inputFile, effectiveOutDir, settings, params],
+    () =>
+      buildToolCommand(toolId, inputFile, effectiveOutDir, settings, params, {
+        mediaInfo,
+      }),
+    [toolId, inputFile, effectiveOutDir, settings, params, mediaInfo],
   );
 
   const summaryParts = useMemo(() => {
@@ -107,15 +147,22 @@ export function FfmpegToolView({ toolId }: FfmpegToolViewProps) {
   }, [toolId, params, settings.hwAccel]);
 
   const handleExecute = async () => {
+    if (!canAcquireForegroundJob()) return;
+    if (built.validationError) return;
     if (!inputFile && batchQueue.length === 0) return;
-    clearLogs();
+
     const ffmpegBin =
       settings.ffmpegBin !== "ffmpeg (System PATH)" ? settings.ffmpegBin : undefined;
 
     if (batchQueue.length > 0) {
+      const hasIncomplete = batchQueue.some((i) => i.status !== "done");
+      const targets = hasIncomplete
+        ? batchQueue.filter((i) => i.status !== "done")
+        : batchQueue;
+
       const updateBatchItemStatus = useMediaStore.getState().updateBatchItemStatus;
-      for (const item of batchQueue) {
-        updateBatchItemStatus(item.id, "running");
+      const usedDests = new Set<string>();
+      const planned = targets.map((item) => {
         const itemBuilt = buildToolCommand(
           toolId,
           item.filePath,
@@ -123,24 +170,112 @@ export function FfmpegToolView({ toolId }: FfmpegToolViewProps) {
           settings,
           params,
         );
-        startJob(toolId, itemBuilt.destination ?? null);
+        const dest = itemBuilt.destination
+          ? disambiguateDestination(itemBuilt.destination, usedDests)
+          : "";
+        const args = dest ? replaceDestinationArg(itemBuilt.args, dest) : itemBuilt.args;
+        return { item, dest, args, duration: itemBuilt.duration };
+      });
+
+      const overwriteCheck = await checkOverwriteBeforeRun(
+        planned.map((p) => p.dest),
+        settings.promptOverwrite,
+        true,
+      );
+      if (!overwriteCheck.proceed) return;
+
+      clearLogs();
+      for (const entry of planned) {
+        if (
+          !overwriteCheck.overwriteAllowed &&
+          entry.dest &&
+          overwriteCheck.existingPaths.has(entry.dest.toLowerCase())
+        ) {
+          updateBatchItemStatus(entry.item.id, "done", undefined, entry.dest);
+          useJobStore
+            .getState()
+            .appendLog(`Skipped existing output: ${entry.dest}`);
+          continue;
+        }
+
+        const jobId = createJobId();
+        updateBatchItemStatus(entry.item.id, "running", undefined, entry.dest);
+        const started = startJob(toolId, entry.dest || null, jobId);
+        if (!started) {
+          updateBatchItemStatus(entry.item.id, "error", "Another job is running");
+          break;
+        }
+
+        const finalArgs = applyOverwriteFlag(
+          entry.args,
+          overwriteCheck.overwriteAllowed || !settings.promptOverwrite,
+        );
+
         try {
-          await tauriApi.executeFfmpeg(itemBuilt.args, undefined, ffmpegBin);
-          updateBatchItemStatus(item.id, "done");
+          await tauriApi.executeFfmpeg(
+            finalArgs,
+            entry.duration ?? undefined,
+            ffmpegBin,
+            jobId,
+          );
+          const finish = await waitForJobFinish(jobId);
+          if (finish.cancelled) {
+            updateBatchItemStatus(entry.item.id, "error", "Cancelled");
+            break;
+          }
+          if (finish.success) {
+            updateBatchItemStatus(
+              entry.item.id,
+              "done",
+              undefined,
+              finish.output_path ?? entry.dest,
+            );
+          } else {
+            updateBatchItemStatus(entry.item.id, "error", finish.message);
+          }
         } catch (err) {
-          updateBatchItemStatus(item.id, "error", String(err));
-          useJobStore.getState().appendLog(`Error (${item.fileName}): ${String(err)}`);
+          const msg = String(err);
+          updateBatchItemStatus(entry.item.id, "error", msg);
+          useJobStore.getState().appendLog(`Error (${entry.item.fileName}): ${msg}`);
+          useJobStore.getState().finishJob({
+            job_id: jobId,
+            success: false,
+            exit_code: -1,
+            message: msg,
+          });
         }
       }
       return;
     }
 
-    startJob(toolId, built.destination ?? null);
+    const overwriteCheck = await checkOverwriteBeforeRun(
+      built.destination ? [built.destination] : [],
+      settings.promptOverwrite,
+      false,
+    );
+    if (!overwriteCheck.proceed) return;
+
+    const finalArgs = applyOverwriteFlag(
+      built.args,
+      overwriteCheck.overwriteAllowed || !settings.promptOverwrite,
+    );
+
+    clearLogs();
+    const jobId = createJobId();
+    const started = startJob(toolId, built.destination ?? null, jobId);
+    if (!started) return;
+
     try {
-      await tauriApi.executeFfmpeg(built.args, mediaInfo?.duration_seconds, ffmpegBin);
+      await tauriApi.executeFfmpeg(
+        finalArgs,
+        mediaInfo?.duration_seconds ?? built.duration ?? undefined,
+        ffmpegBin,
+        jobId,
+      );
     } catch (err) {
       useJobStore.getState().appendLog(`Error: ${String(err)}`);
       useJobStore.getState().finishJob({
+        job_id: jobId,
         success: false,
         exit_code: -1,
         message: String(err),
@@ -152,9 +287,18 @@ export function FfmpegToolView({ toolId }: FfmpegToolViewProps) {
     tauriApi.cancelFfmpeg().catch(() => {});
   };
 
+  const canRun = Boolean(
+    schema &&
+      (inputFile || batchQueue.length > 0) &&
+      !built.validationError,
+  );
+  const disabledReason = built.validationError
+    ? built.validationError
+    : "Select an input file or add files to batch queue";
+
   useJobExecutor({
-    canExecute: Boolean(schema && (inputFile || batchQueue.length > 0)),
-    disabledReason: "Select an input file or add files to batch queue",
+    canExecute: canRun,
+    disabledReason,
     onExecute: handleExecute,
     onCancel: handleCancel,
   });
@@ -182,13 +326,13 @@ export function FfmpegToolView({ toolId }: FfmpegToolViewProps) {
       ...customPresets,
       { id: `custom-${Date.now()}`, label, values: { ...params } },
     ];
-    setCustomPresets(next);
+    setCustomPresetsState({ toolId, items: next });
     saveCustomPresets(toolId, next);
   };
 
   const handleDeleteCustomPreset = (id: string) => {
     const next = customPresets.filter((p) => p.id !== id);
-    setCustomPresets(next);
+    setCustomPresetsState({ toolId, items: next });
     saveCustomPresets(toolId, next);
   };
 
@@ -287,6 +431,35 @@ export function FfmpegToolView({ toolId }: FfmpegToolViewProps) {
                   />
                 );
               }
+              if (field.id === "second-audio-path") {
+                return (
+                  <div key={field.id} className="flex items-end gap-2">
+                    <div className="flex-1">
+                      <InputField
+                        id={field.id}
+                        label={field.label}
+                        type={field.inputType}
+                        placeholder={field.placeholder}
+                        value={String(params[field.id] ?? field.defaultValue)}
+                        onChange={(v) => setToolParam(toolId, field.id, v)}
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="default"
+                      onClick={() =>
+                        tauriApi.pickFile("audio").then((p) => {
+                          if (p) setToolParam(toolId, "second-audio-path", p);
+                        })
+                      }
+                    >
+                      <RiFolderOpenLine data-icon="inline-start" />
+                      Browse
+                    </Button>
+                  </div>
+                );
+              }
               return (
                 <InputField
                   key={field.id}
@@ -300,6 +473,28 @@ export function FfmpegToolView({ toolId }: FfmpegToolViewProps) {
               );
             })}
           </FieldGroup>
+          {(toolId === "compress" || toolId === "compress_audio") && built.estimate && (
+            <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/20 px-3 py-2 text-xs">
+              <span className="font-medium">
+                Target: {built.estimate.targetMb ?? "--"} MB
+              </span>
+              {built.estimate.videoBitrateK !== undefined && (
+                <Badge variant="secondary">
+                  Video ~{built.estimate.videoBitrateK.toLocaleString()} kbps
+                </Badge>
+              )}
+              {built.estimate.audioBitrateK !== undefined && (
+                <Badge variant="secondary">
+                  Audio {built.estimate.audioBitrateK} kbps
+                </Badge>
+              )}
+              {!built.estimate.hasKnownDuration && (
+                <Badge variant="outline">
+                  Estimated (source duration unknown)
+                </Badge>
+              )}
+            </div>
+          )}
         </section>
       </fieldset>
 

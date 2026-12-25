@@ -506,6 +506,10 @@ export function applyThemeToDocument(theme: ThemeSettings) {
   root.style.setProperty("--input", border);
   root.style.setProperty("--ring", primary);
   root.style.setProperty("--radius", `${theme.radiusRem ?? 0.25}rem`);
+  root.style.setProperty(
+    "--backdrop-blur",
+    theme.blurEnabled ? `${theme.blurRadius ?? 6}px` : "0px",
+  );
 
   if (theme.blurEnabled) {
     root.dataset.acrylic = "true";

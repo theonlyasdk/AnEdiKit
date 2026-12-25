@@ -9,11 +9,28 @@ import {
   RiToolsLine,
 } from "@remixicon/react";
 import { Button } from "@/components/ui/button";
+import { Progress } from "@/components/ui/progress";
 import { SidebarTrigger } from "@/components/ui/sidebar";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { useTheme } from "@/components/theme-provider";
 import { isTauriRuntime, tauriApi } from "@/lib/tauri";
 import { applyThemeModePatch, resolveColorMode } from "@/lib/themeEngine";
 import { useSettingsStore } from "@/stores/useSettingsStore";
+import { useToolsStore } from "@/stores/useToolsStore";
+
+const TOOL_DISPLAY_NAMES: Record<string, string> = {
+  ffmpeg: "FFmpeg",
+  ffprobe: "FFprobe",
+  ytdlp: "yt-dlp",
+  deno: "Deno",
+};
+
+const RING_RADIUS = 7.5;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
 interface TitlebarProps {
   onOpenToolsManager?: () => void;
@@ -29,6 +46,10 @@ export function Titlebar({
   const useSystemTitlebar = useSettingsStore(
     (s) => s.settings.useSystemTitlebar,
   );
+  const updatingTool = useToolsStore((s) => s.updatingTool);
+  const batchTotal = useToolsStore((s) => s.batchTotal);
+  const batchCompleted = useToolsStore((s) => s.batchCompleted);
+  const progressState = useToolsStore((s) => s.progressState);
   const { theme, setTheme } = useTheme();
   const [isMaximized, setIsMaximized] = useState(false);
 
@@ -59,19 +80,109 @@ export function Titlebar({
       .updateTheme(applyThemeModePatch(current, resolved));
   };
 
+  const overallPct =
+    batchTotal > 1
+      ? Math.min(
+          100,
+          Math.max(
+            0,
+            Math.round(
+              ((batchCompleted + (progressState?.pct ?? 0) / 100) / batchTotal) *
+                100,
+            ),
+          ),
+        )
+      : Math.min(100, Math.max(0, progressState?.pct ?? 0));
+  const isIndeterminate =
+    progressState?.phase === "updating" && (progressState?.pct ?? 0) === 0;
+  const ringPct = isIndeterminate ? 30 : Math.max(4, overallPct);
+  const strokeDashoffset = RING_CIRCUMFERENCE * (1 - ringPct / 100);
+
   return (
     <header
       data-tauri-drag-region
       className="relative flex h-10 shrink-0 items-center justify-between gap-2 border-b bg-background/95 pl-2 pr-0 select-none"
     >
-      <div data-tauri-drag-region className="flex shrink-0 items-center gap-2">
+      <div data-tauri-drag-region className="flex shrink-0 items-center gap-1.5">
         <SidebarTrigger />
         <span
           data-tauri-drag-region
-          className="font-heading text-sm font-semibold tracking-tight"
+          className="inline-flex h-7 items-center font-heading text-sm leading-none font-semibold tracking-tight"
         >
           AnEdiKit
         </span>
+        {updatingTool && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  onClick={onOpenToolsManager}
+                  aria-label={`Updating ${TOOL_DISPLAY_NAMES[updatingTool] ?? updatingTool} ${overallPct}%`}
+                  className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[min(var(--radius-md),12px)] text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground"
+                />
+              }
+            >
+              <svg
+                className={`size-4 shrink-0 ${isIndeterminate ? "animate-spin" : ""}`}
+                viewBox="0 0 20 20"
+                aria-hidden="true"
+              >
+                <circle
+                  cx="10"
+                  cy="10"
+                  r={RING_RADIUS}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.5"
+                  className="text-muted-foreground/25"
+                />
+                <circle
+                  cx="10"
+                  cy="10"
+                  r={RING_RADIUS}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                  strokeDasharray={RING_CIRCUMFERENCE}
+                  strokeDashoffset={strokeDashoffset}
+                  transform="rotate(-90 10 10)"
+                  className="text-primary transition-[stroke-dashoffset] duration-200"
+                />
+              </svg>
+            </TooltipTrigger>
+            <TooltipContent
+              variant="card"
+              side="bottom"
+              sideOffset={8}
+              className="w-64 gap-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-foreground">
+                  Updating {TOOL_DISPLAY_NAMES[updatingTool] ?? updatingTool}
+                  {batchTotal > 1
+                    ? ` (${batchCompleted + 1} of ${batchTotal})`
+                    : ""}
+                </span>
+                <span className="font-semibold text-primary tabular-nums">
+                  {progressState?.pct ?? 0}%
+                </span>
+              </div>
+              <Progress value={progressState?.pct ?? 0} />
+              <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <span className="truncate">
+                  {progressState?.phase === "extracting"
+                    ? `Extracting${progressState.detail ? `: ${progressState.detail}` : "..."}`
+                    : progressState?.phase === "updating"
+                      ? progressState.detail || "Checking for updates..."
+                      : progressState?.detail || "Downloading..."}
+                </span>
+                <span className="shrink-0">Click to open</span>
+              </div>
+            </TooltipContent>
+          </Tooltip>
+        )}
       </div>
 
       {onOpenCommandPalette && (
@@ -85,7 +196,7 @@ export function Titlebar({
             <RiSearchLine className="size-3.5 shrink-0" />
             <span className="truncate">Search tools, themes, actions...</span>
           </span>
-          <kbd className="inline-flex h-5 shrink-0 items-center rounded border bg-background/60 px-1.5 font-mono text-[10px] text-muted-foreground">
+          <kbd className="inline-flex h-5 shrink-0 items-center justify-center rounded border bg-background/60 px-1.5 font-mono text-[10px] leading-none text-muted-foreground">
             Ctrl+K
           </kbd>
         </button>

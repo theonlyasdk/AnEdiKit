@@ -717,7 +717,7 @@ def cmd_ai_upscaler(args_json):
 
     providers = get_execution_providers(device)
     active_device_label = "GPU" if any("CUDA" in p or "Dml" in p or "Tensorrt" in p for p in providers) else "CPU"
-    log_progress(15, f"Reading source image ({scale}x target, model: {model_name}) on {active_device_label}...")
+    log_progress(15, f"Reading source image ({scale}x perceptual scaling, profile: {model_name}) on {active_device_label}...")
     from PIL import Image, ImageEnhance, ImageFilter, ImageOps
     import cv2
     import numpy as np
@@ -993,7 +993,7 @@ def cmd_restore_denoise(args_json):
         bgr = img
 
     log_progress(50, f"Executing {method} algorithm (strength: {strength})...")
-    if method == "nlmeans":
+    if method in ("nlmeans", "nlm"):
         if len(bgr.shape) == 3:
             processed = cv2.fastNlMeansDenoisingColored(bgr, None, strength, strength, 7, 21)
         else:
@@ -1001,8 +1001,8 @@ def cmd_restore_denoise(args_json):
     elif method == "bilateral":
         d = int(max(5, min(15, strength)))
         processed = cv2.bilateralFilter(bgr, d, strength * 4, strength * 4)
-    elif method == "deblur_sharpen":
-        gaussian = cv2.GaussianBlur(bgr, (0, 0), strength / 4.0)
+    elif method in ("deblur_sharpen", "sharpen"):
+        gaussian = cv2.GaussianBlur(bgr, (0, 0), max(0.5, strength / 4.0))
         processed = cv2.addWeighted(bgr, 1.5, gaussian, -0.5, 0)
     elif method == "clahe_enhance":
         # Adaptive Histogram Equalization for contrast and low-light restoration
@@ -1188,6 +1188,13 @@ def main():
 
     try:
         params_json = parse_params_arg(args.params)
+        if (
+            not params_json.get("overwrite", True)
+            and not params_json.get("replace_source", False)
+            and params_json.get("output_path")
+            and os.path.isfile(params_json["output_path"])
+        ):
+            raise ValueError(f"Output file already exists: {params_json['output_path']}")
         if args.task == "bg_remover":
             res = cmd_bg_remover(params_json)
         elif args.task == "ai_upscaler":

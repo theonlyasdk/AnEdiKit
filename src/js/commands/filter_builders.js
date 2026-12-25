@@ -1,6 +1,12 @@
 // AnEdiKit - Filter-graph builders (speed/crop/stabilize/normalize).
-import { probeIsAudioOnly, probeHasAudio } from "./probe_cache.js";
-import { isAudioPath, resolveDestinationPath } from "./path_helpers.js";
+import { probeIsAudioOnly } from "./probe_cache.js";
+import {
+  isAudioPath,
+  resolveDestinationPath,
+  readOpt,
+  readSelectOpt,
+  getOverwriteArg,
+} from "./path_helpers.js";
 import { getResolvedHwaccel, getHwaccelInputArgs, applyVideoEncoderOptions } from "./hwaccel.js";
 
 function buildAtempoFilter(speed) {
@@ -24,25 +30,26 @@ function buildAtempoFilter(speed) {
 }
 
 
-export function buildSpeedMotionCommand(inputFile, outputDir, settings = {}, durationSec = null) {
-  const args = ["-y"];
+export function buildSpeedMotionCommand(inputFile, outputDir, settings = {}, durationSec = null, extraParams = {}) {
+  const options = extraParams?.options ?? null;
+  const args = [getOverwriteArg(extraParams)];
   const src = inputFile || "C:\\Users\\User\\Videos\\input_sample.mp4";
   const baseName = src.split(/[/\\]/).pop()?.replace(/\.[^/.]+$/, "") || "output";
 
-  const presetVal = document.getElementById("speed-preset")?.value || "2.0";
+  const presetVal = readSelectOpt(options, "speed-preset", "2.0");
   let speed = 2.0;
   if (presetVal === "custom") {
-    speed = parseFloat(document.getElementById("speed-custom-val")?.value) || 2.0;
+    speed = parseFloat(readOpt(options, "speed-custom-val", "2.0")) || 2.0;
   } else {
     speed = parseFloat(presetVal) || 2.0;
   }
   if (speed <= 0) speed = 1.0;
 
-  const audioMode = document.getElementById("speed-audio-mode")?.value || "atempo";
-  const interpMode = document.getElementById("speed-interp")?.value || "none";
-  const container = document.getElementById("speed-container")?.value || "mp4";
+  const audioMode = readSelectOpt(options, "speed-audio-mode", "atempo");
+  const interpMode = readSelectOpt(options, "speed-interp", "none");
+  const container = readSelectOpt(options, "speed-container", "mp4");
 
-  const dst = resolveDestinationPath(`${baseName}_${speed}x.${container}`, settings, src);
+  const dst = resolveDestinationPath(`${baseName}_${speed}x.${container}`, settings, src, options);
 
   const hwChoice = getResolvedHwaccel(settings);
   args.push(...getHwaccelInputArgs(hwChoice));
@@ -87,17 +94,18 @@ export function buildSpeedMotionCommand(inputFile, outputDir, settings = {}, dur
 }
 
 
-export function buildAspectCropCommand(inputFile, outputDir, settings = {}, durationSec = null) {
-  const args = ["-y"];
+export function buildAspectCropCommand(inputFile, outputDir, settings = {}, durationSec = null, extraParams = {}) {
+  const options = extraParams?.options ?? null;
+  const args = [getOverwriteArg(extraParams)];
   const src = inputFile || "C:\\Users\\User\\Videos\\input_sample.mp4";
   const baseName = src.split(/[/\\]/).pop()?.replace(/\.[^/.]+$/, "") || "output";
 
-  const ratio = document.getElementById("crop-ratio")?.value || "9:16";
-  const mode = document.getElementById("crop-mode")?.value || "center_crop";
-  const crf = document.getElementById("crop-crf")?.value || "23";
-  const container = document.getElementById("crop-container")?.value || "mp4";
+  const ratio = readSelectOpt(options, "crop-ratio", "9:16");
+  const mode = readSelectOpt(options, "crop-mode", "center_crop");
+  const crf = readSelectOpt(options, "crop-crf", "23");
+  const container = readSelectOpt(options, "crop-container", "mp4");
 
-  const dst = resolveDestinationPath(`${baseName}_${ratio.replace(":", "x")}.${container}`, settings, src);
+  const dst = resolveDestinationPath(`${baseName}_${ratio.replace(":", "x")}.${container}`, settings, src, options);
 
   const hwChoice = getResolvedHwaccel(settings);
   args.push(...getHwaccelInputArgs(hwChoice));
@@ -112,11 +120,11 @@ export function buildAspectCropCommand(inputFile, outputDir, settings = {}, dura
     args.push("-vf", `crop='min(iw,ih*(${rw}/${rh}))':'min(ih,iw*(${rh}/${rw}))'`);
     applyVideoEncoderOptions(args, "libx264", settings, { crf, preset: "medium" });
     args.push("-c:a", "copy");
-  } else if (mode === "pad_black") {
+  } else if (mode === "pad_black" || mode === "black_pad") {
     args.push("-vf", `pad='max(iw,ih*(${rw}/${rh}))':'max(ih,iw*(${rh}/${rw}))':(ow-iw)/2:(oh-ih)/2:black`);
     applyVideoEncoderOptions(args, "libx264", settings, { crf, preset: "medium" });
     args.push("-c:a", "copy");
-  } else if (mode === "pad_blur") {
+  } else if (mode === "pad_blur" || mode === "blur_pad") {
     let targetW = 1080;
     let targetH = Math.round(targetW * (rh / rw));
     if (targetH % 2 !== 0) targetH++;
@@ -149,16 +157,17 @@ export function buildAspectCropCommand(inputFile, outputDir, settings = {}, dura
 }
 
 
-export function buildStabilizeCommand(inputFile, outputDir, settings = {}, durationSec = null) {
-  const args = ["-y"];
+export function buildStabilizeCommand(inputFile, outputDir, settings = {}, durationSec = null, extraParams = {}) {
+  const options = extraParams?.options ?? null;
+  const args = [getOverwriteArg(extraParams)];
   const src = inputFile || "C:\\Users\\User\\Videos\\input_sample.mp4";
   const baseName = src.split(/[/\\]/).pop()?.replace(/\.[^/.]+$/, "") || "output";
 
-  const smooth = document.getElementById("stab-smooth")?.value || "medium";
-  const border = document.getElementById("stab-border")?.value || "crop";
-  const container = document.getElementById("stab-container")?.value || "mp4";
+  const smooth = readSelectOpt(options, "stab-smooth", "medium");
+  const border = readSelectOpt(options, "stab-border", "crop");
+  const container = readSelectOpt(options, "stab-container", "mp4");
 
-  const dst = resolveDestinationPath(`${baseName}_stabilized.${container}`, settings, src);
+  const dst = resolveDestinationPath(`${baseName}_stabilized.${container}`, settings, src, options);
 
   const hwChoice = getResolvedHwaccel(settings);
   args.push(...getHwaccelInputArgs(hwChoice));
@@ -167,9 +176,17 @@ export function buildStabilizeCommand(inputFile, outputDir, settings = {}, durat
 
   let rx = 32;
   let ry = 32;
-  if (smooth === "low") { rx = 16; ry = 16; }
-  else if (smooth === "high") { rx = 64; ry = 64; }
-  else if (smooth === "tripod") { rx = 64; ry = 64; }
+  if (smooth === "low" || smooth === "5") { rx = 16; ry = 16; }
+  else if (smooth === "medium" || smooth === "10") { rx = 32; ry = 32; }
+  else if (smooth === "high" || smooth === "tripod" || smooth === "20") { rx = 64; ry = 64; }
+  else {
+    const num = parseInt(smooth, 10);
+    if (Number.isFinite(num) && num > 0) {
+      const clamped = Math.max(8, Math.min(64, Math.round(num * 3.2)));
+      rx = clamped;
+      ry = clamped;
+    }
+  }
 
   let edgeStr = border === "black" ? "blank" : "mirror";
   let filterStr = `deshake=rx=${rx}:ry=${ry}:edge=${edgeStr}:blocksize=32:contrast=125:search=0`;
@@ -191,16 +208,17 @@ export function buildStabilizeCommand(inputFile, outputDir, settings = {}, durat
 }
 
 
-export function buildNormalizeCommand(inputFile, outputDir, settings = {}, durationSec = null) {
-  const args = ["-y"];
+export function buildNormalizeCommand(inputFile, outputDir, settings = {}, durationSec = null, extraParams = {}) {
+  const options = extraParams?.options ?? null;
+  const args = [getOverwriteArg(extraParams)];
   const src = inputFile || "C:\\Users\\User\\Videos\\input_sample.mp4";
   const baseName = src.split(/[/\\]/).pop()?.replace(/\.[^/.]+$/, "") || "output";
 
-  const target = document.getElementById("norm-target")?.value || "spotify_youtube";
-  const customLufs = document.getElementById("norm-custom-lufs")?.value || "-14";
-  const tp = document.getElementById("norm-tp")?.value || "-1.0";
-  const videoMode = document.getElementById("norm-video-mode")?.value || "copy";
-  const acodec = document.getElementById("norm-acodec")?.value || "aac";
+  const target = readSelectOpt(options, "norm-target", "spotify_youtube");
+  const customLufs = readSelectOpt(options, "norm-custom-lufs", "-14");
+  const tp = readSelectOpt(options, "norm-tp", "-1.0");
+  const videoMode = readSelectOpt(options, "norm-video-mode", "copy");
+  const acodec = readSelectOpt(options, "norm-acodec", "aac");
 
   // Pure-audio inputs have no video stream: `-c:v copy` fails and .mp4 is the
   // wrong container. Detect via probe (authoritative) with an extension
@@ -215,27 +233,42 @@ export function buildNormalizeCommand(inputFile, outputDir, settings = {}, durat
     ext = acodecExt;
   }
 
-  const dst = resolveDestinationPath(`${baseName}_normalized.${ext}`, settings, src);
+  const dst = resolveDestinationPath(`${baseName}_normalized.${ext}`, settings, src, options);
 
   args.push("-i", src);
 
   let afFilter = `loudnorm=I=-14:TP=${tp}:LRA=11`;
-  if (target === "apple_podcast") {
+  if (target === "apple_podcast" || target === "-16") {
     afFilter = `loudnorm=I=-16:TP=${tp}:LRA=11`;
-  } else if (target === "ebu_r128") {
+  } else if (target === "ebu_r128" || target === "-23") {
     afFilter = `loudnorm=I=-23:TP=${tp}:LRA=11`;
+  } else if (target === "spotify_youtube" || target === "-14") {
+    afFilter = `loudnorm=I=-14:TP=${tp}:LRA=11`;
   } else if (target === "custom") {
-    afFilter = `loudnorm=I=${customLufs}:TP=${tp}:LRA=11`;
+    const parsedLufs = parseFloat(customLufs);
+    const safeLufs = Number.isFinite(parsedLufs) ? Math.max(-70, Math.min(-5, parsedLufs)) : -14;
+    afFilter = `loudnorm=I=${safeLufs}:TP=${tp}:LRA=11`;
   } else if (target === "dynaudnorm") {
     afFilter = "dynaudnorm=f=150:g=15:p=0.95";
   } else if (target === "peak") {
     afFilter = "volume=0dB";
+  } else {
+    const parsedTarget = parseFloat(target);
+    if (Number.isFinite(parsedTarget)) {
+      const safeLufs = Math.max(-70, Math.min(-5, parsedTarget));
+      afFilter = `loudnorm=I=${safeLufs}:TP=${tp}:LRA=11`;
+    }
   }
 
   if (videoMode === "strip" || inputIsAudio) {
     args.push("-vn", "-af", afFilter, "-c:a", acodec);
   } else {
-    args.push("-c:v", "copy", "-af", afFilter, "-c:a", acodec);
+    if (videoMode === "reencode") {
+      applyVideoEncoderOptions(args, "libx264", settings, { crf: "23", preset: "medium" });
+    } else {
+      args.push("-c:v", "copy");
+    }
+    args.push("-af", afFilter, "-c:a", acodec);
   }
 
   if (acodec === "aac" || acodec === "libmp3lame") {

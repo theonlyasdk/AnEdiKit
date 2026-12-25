@@ -63,48 +63,8 @@ fn percent_decode_str(clean: &str) -> String {
     String::from_utf8(decoded).unwrap_or_else(|_| clean.to_string())
 }
 
-#[tauri::command]
-pub fn pick_file(filter_mode: Option<String>) -> Option<String> {
-    let mut dialog = rfd::FileDialog::new();
-    match filter_mode.as_deref() {
-        Some("pdf") => {
-            dialog = dialog.add_filter("PDF Files", &["pdf"]);
-        }
-        Some("image") => {
-            dialog = dialog.add_filter(
-                "Image Files",
-                &["png", "jpg", "jpeg", "webp", "bmp", "tiff", "gif", "svg", "ico"],
-            );
-        }
-        Some("audio") => {
-            dialog = dialog.add_filter(
-                "Audio Files",
-                &["mp3", "wav", "flac", "m4a", "ogg", "opus", "aac"],
-            );
-        }
-        Some("video") => {
-            dialog = dialog.add_filter(
-                "Video Files",
-                &["mp4", "mkv", "webm", "mov", "avi", "flv", "ts", "wmv"],
-            );
-        }
-        _ => {
-            dialog = dialog.add_filter(
-                "Media & Image Files",
-                &[
-                    "mp4", "mkv", "webm", "mov", "avi", "flv", "ts", "wmv", "m4v", "mp3", "wav", "flac", "m4a",
-                    "ogg", "opus", "wma", "aiff", "png", "jpg", "jpeg", "webp", "bmp", "tiff", "gif", "svg",
-                ],
-            );
-        }
-    }
-    dialog.pick_file().map(|p| p.to_string_lossy().to_string())
-}
-
-#[tauri::command]
-pub fn pick_files(filter_mode: Option<String>) -> Vec<String> {
-    let mut dialog = rfd::FileDialog::new();
-    match filter_mode.as_deref() {
+fn apply_file_filter(mut dialog: rfd::FileDialog, filter_mode: Option<&str>) -> rfd::FileDialog {
+    match filter_mode {
         Some("pdf") => {
             dialog = dialog.add_filter("PDF Files", &["pdf"]);
         }
@@ -126,7 +86,7 @@ pub fn pick_files(filter_mode: Option<String>) -> Vec<String> {
                 &["mp4", "mkv", "webm", "mov", "avi", "flv", "ts", "wmv", "m4v"],
             );
         }
-        _ => {
+        Some("media") => {
             dialog = dialog.add_filter(
                 "Media & Image Files",
                 &[
@@ -135,7 +95,28 @@ pub fn pick_files(filter_mode: Option<String>) -> Vec<String> {
                 ],
             );
         }
+        Some("office") => {
+            dialog = dialog.add_filter(
+                "Office & Document Files",
+                &["docx", "doc", "pptx", "ppt", "xlsx", "xls", "pdf", "html", "htm", "txt"],
+            );
+        }
+        _ => {
+            dialog = dialog.add_filter("All Files", &["*"]);
+        }
     }
+    dialog
+}
+
+#[tauri::command]
+pub fn pick_file(filter_mode: Option<String>) -> Option<String> {
+    let dialog = apply_file_filter(rfd::FileDialog::new(), filter_mode.as_deref());
+    dialog.pick_file().map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn pick_files(filter_mode: Option<String>) -> Vec<String> {
+    let dialog = apply_file_filter(rfd::FileDialog::new(), filter_mode.as_deref());
     dialog
         .pick_files()
         .map(|paths| {
@@ -223,6 +204,35 @@ pub fn check_file_exists(file_path: String) -> bool {
     p.exists() && p.is_file()
 }
 
+#[tauri::command]
+pub fn check_files_exist(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|raw| {
+            let decoded = percent_decode_path(raw);
+            let p = std::path::Path::new(&decoded);
+            p.exists() && p.is_file()
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub fn get_default_dirs() -> crate::models::DefaultDirs {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    let home_path = std::path::PathBuf::from(&home);
+    let pick = |sub: &str| home_path.join(sub).to_string_lossy().to_string();
+    crate::models::DefaultDirs {
+        home: home_path.to_string_lossy().to_string(),
+        videos: pick("Videos"),
+        music: pick("Music"),
+        pictures: pick("Pictures"),
+        documents: pick("Documents"),
+        downloads: pick("Downloads"),
+    }
+}
+
 pub(crate) fn read_image_data_internal(file_path: String) -> Result<String, String> {
     let decoded = percent_decode_path(&file_path);
     let p = std::path::Path::new(&decoded);
@@ -261,9 +271,50 @@ pub async fn read_image_data(file_path: String) -> Result<String, String> {
         .map_err(|e| format!("Async task execution failed: {}", e))?
 }
 
+fn normalize_local_path(raw: &str) -> String {
+    let decoded = percent_decode_path(raw).trim().to_string();
+    #[cfg(windows)]
+    {
+        return decoded.replace('/', "\\");
+    }
+    #[cfg(not(windows))]
+    decoded
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RevealTarget {
+    File(std::path::PathBuf),
+    Dir(std::path::PathBuf),
+}
+
+pub(crate) fn resolve_reveal_target(raw: &str) -> Result<RevealTarget, String> {
+    let normalized = normalize_local_path(raw);
+    if normalized.is_empty() {
+        return Err("Path is empty".into());
+    }
+    let path = std::path::PathBuf::from(&normalized);
+    if path.is_file() {
+        return Ok(RevealTarget::File(path));
+    }
+    if path.is_dir() {
+        return Ok(RevealTarget::Dir(path));
+    }
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        if dir.is_dir() {
+            return Ok(RevealTarget::Dir(dir.to_path_buf()));
+        }
+        ancestor = match dir.parent() {
+            Some(p) if p != dir => Some(p),
+            _ => None,
+        };
+    }
+    Err("Path does not exist".into())
+}
+
 #[tauri::command]
 pub fn open_file(app: tauri::AppHandle, file_path: String) -> Result<(), String> {
-    let decoded = percent_decode_path(&file_path);
+    let decoded = normalize_local_path(&file_path);
     let path = std::path::Path::new(&decoded);
     if !path.exists() {
         return Err("File does not exist".into());
@@ -276,41 +327,31 @@ pub fn open_file(app: tauri::AppHandle, file_path: String) -> Result<(), String>
 }
 
 #[tauri::command]
-pub fn show_in_folder(file_path: String) -> Result<(), String> {
-    let decoded = percent_decode_path(&file_path);
-    let path = std::path::Path::new(&decoded);
-    #[cfg(windows)]
-    {
-        if path.is_dir() {
-            let _ = Command::new("explorer")
-                .arg(&decoded)
-                .creation_flags(0x08000000)
-                .spawn();
-        } else if path.is_file() {
-            let _ = Command::new("explorer")
-                .arg(format!("/select,{}", decoded))
-                .creation_flags(0x08000000)
-                .spawn();
-        } else if let Some(parent) = path.parent() {
-            let mut ancestor = parent;
-            loop {
-                if ancestor.exists() {
-                    let _ = Command::new("explorer")
-                        .arg(ancestor.to_string_lossy().as_ref())
-                        .creation_flags(0x08000000)
-                        .spawn();
-                    break;
+pub fn show_in_folder(app: tauri::AppHandle, file_path: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+
+    match resolve_reveal_target(&file_path)? {
+        RevealTarget::File(path) => {
+            if let Err(err) = tauri_plugin_opener::reveal_item_in_dir(&path) {
+                if let Some(parent) = path.parent() {
+                    if parent.is_dir() {
+                        app.opener()
+                            .open_path(parent.to_string_lossy().as_ref(), None::<&str>)
+                            .map_err(|e| format!("Failed to open output folder: {} ({})", e, err))?;
+                        return Ok(());
+                    }
                 }
-                match ancestor.parent() {
-                    Some(p) if p != ancestor => ancestor = p,
-                    _ => return Err("Path does not exist".into()),
-                }
+                return Err(format!("Failed to reveal file in folder: {}", err));
             }
-        } else {
-            return Err("Path does not exist".into());
+            Ok(())
+        }
+        RevealTarget::Dir(dir) => {
+            app.opener()
+                .open_path(dir.to_string_lossy().as_ref(), None::<&str>)
+                .map_err(|e| format!("Failed to open folder: {}", e))?;
+            Ok(())
         }
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -726,6 +767,46 @@ mod tests {
 
         for (input, expected) in cases {
             assert_eq!(percent_decode_path(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn resolve_reveal_target_handles_files_dirs_and_missing_children() {
+        let dir = temp_path("reveal_dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("song with spaces.mp3");
+        std::fs::write(&file, b"audio").unwrap();
+
+        struct DirCleanup(PathBuf);
+        impl Drop for DirCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = DirCleanup(dir.clone());
+
+        assert_eq!(
+            resolve_reveal_target(file.to_string_lossy().as_ref()).unwrap(),
+            RevealTarget::File(file.clone())
+        );
+        assert_eq!(
+            resolve_reveal_target(dir.to_string_lossy().as_ref()).unwrap(),
+            RevealTarget::Dir(dir.clone())
+        );
+
+        let missing_child = dir.join("not_created_yet.mp3");
+        assert_eq!(
+            resolve_reveal_target(missing_child.to_string_lossy().as_ref()).unwrap(),
+            RevealTarget::Dir(dir.clone())
+        );
+
+        #[cfg(windows)]
+        {
+            let slash_path = file.to_string_lossy().replace('\\', "/");
+            assert_eq!(
+                resolve_reveal_target(&slash_path).unwrap(),
+                RevealTarget::File(file.clone())
+            );
         }
     }
 }

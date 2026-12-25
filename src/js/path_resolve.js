@@ -17,6 +17,14 @@ export function joinWinPath(dir, name) {
   return `${String(dir).replace(/[/\\]+$/, "")}\\${name}`;
 }
 
+export function joinPath(dir, name) {
+  const cleanDir = String(dir || "").replace(/[/\\]+$/, "");
+  if (!cleanDir) return name;
+  const isWindows = cleanDir.includes("\\") || /^[a-zA-Z]:/.test(cleanDir);
+  const sep = isWindows ? "\\" : "/";
+  return `${cleanDir}${sep}${name}`;
+}
+
 export function isFullPath(name) {
   return name.includes("\\") || name.includes("/");
 }
@@ -48,5 +56,5 @@ export function resolveDestinationPathPure(
   let targetName = fullPath || (customName || "").trim() || "";
   if (!targetName) targetName = defaultFileName;
   if (isFullPath(targetName)) return targetName;
-  return joinWinPath(outDir, targetName);
+  return joinPath(outDir, targetName);
 }

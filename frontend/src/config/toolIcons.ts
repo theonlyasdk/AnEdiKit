@@ -12,6 +12,7 @@ import {
   RiFilePdf2Line,
   RiFileZipLine,
   RiFilmLine,
+  RiGridLine,
   RiImageEditLine,
   RiLoopLeftLine,
   RiMagicLine,
@@ -30,6 +31,7 @@ import {
 
 export const TOOL_ICONS: Record<string, ComponentType<{ className?: string }>> = {
   all_tools: RiApps2Line,
+  media_presets: RiGridLine,
   ytdlp_audio: RiMusic2Line,
   ytdlp_video: RiDownloadCloud2Line,
   ytdlp_playlist: RiPlayList2Line,

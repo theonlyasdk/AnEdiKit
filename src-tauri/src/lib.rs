@@ -13,13 +13,6 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
-                #[cfg(target_os = "windows")]
-                {
-                    if !system::is_windows_10() {
-                        use window_vibrancy::apply_acrylic;
-                        let _ = apply_acrylic(&window, Some((0, 0, 0, 0)));
-                    }
-                }
                 #[cfg(target_os = "macos")]
                 {
                     use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
@@ -45,6 +38,8 @@ pub fn run() {
             system::write_temp_text_file,
             system::replace_file,
             system::check_file_exists,
+            system::check_files_exist,
+            system::get_default_dirs,
             system::read_image_data,
             system::open_file,
             system::show_in_folder,
@@ -57,13 +52,18 @@ pub fn run() {
             media::extract_action_frame,
             media::extract_album_art,
             media::extract_audio_peaks,
+            media::cancel_audio_peaks,
             media::extract_timeline_thumbnails,
             media::extract_timeline_frame,
             media::fetch_playlist_videos,
+            media::list_ytdlp_formats,
+            media::get_ytdlp_archive_info,
+            media::clear_ytdlp_archive,
             jobs::execute_ffmpeg,
             jobs::execute_ytdlp,
             jobs::execute_image_ai,
             jobs::render_pdf_pages,
+            jobs::render_pdf_page_range,
             jobs::get_pdf_info,
             jobs::install_pdf_dependencies,
             jobs::cancel_ffmpeg,

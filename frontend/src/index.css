@@ -31,6 +31,7 @@
     --chart-4: oklch(0.555 0.163 48.998);
     --chart-5: oklch(0.473 0.137 46.201);
     --radius: 0.875rem;
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
     --sidebar: oklch(0.987 0.002 197.1);
     --sidebar-foreground: oklch(0.148 0.004 228.8);
     --sidebar-primary: oklch(0.609 0.126 221.723);
@@ -179,4 +180,57 @@
     black calc(100% - var(--fade-bottom)),
     transparent 100%
   );
+}
+
+.dialog-overlay {
+  transition: opacity 250ms var(--ease-out);
+}
+
+.dialog-overlay[data-starting-style],
+.dialog-overlay[data-ending-style] {
+  opacity: 0;
+}
+
+.dialog-content {
+  transform-origin: center;
+  transition:
+    opacity 250ms var(--ease-out),
+    transform 250ms var(--ease-out);
+}
+
+.dialog-content[data-starting-style],
+.dialog-content[data-ending-style] {
+  opacity: 0;
+  transform: scale(0.96);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dialog-overlay,
+  .dialog-content {
+    transition: opacity 200ms ease;
+  }
+
+  .dialog-content[data-starting-style],
+  .dialog-content[data-ending-style] {
+    transform: none;
+  }
+}
+
+@keyframes app-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+#root {
+  animation: app-fade-in 240ms var(--ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #root {
+    animation: app-fade-in 200ms ease;
+  }
 }

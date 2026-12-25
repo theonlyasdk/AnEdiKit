@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   RiApps2Line,
   RiArrowDownSLine,
@@ -43,7 +43,10 @@ function loadFavorites(): string[] {
 const NAV_GROUPS = [
   {
     label: "Overview",
-    items: [{ id: "all_tools", label: "Dashboard" }],
+    items: [
+      { id: "all_tools", label: "Dashboard" },
+      { id: "media_presets", label: "Presets Hub" },
+    ],
   },
   {
     label: "Downloader",
@@ -113,6 +116,66 @@ export function AppSidebar() {
   const blurEnabled = useSettingsStore((s) => s.theme.blurEnabled);
   const [query, setQuery] = useState("");
   const [favorites, setFavorites] = useState<string[]>(() => loadFavorites());
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const pendingPinRef = useRef<{ id: string; rect: DOMRect } | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      searchInputRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useLayoutEffect(() => {
+    const pending = pendingPinRef.current;
+    if (!pending) return;
+    pendingPinRef.current = null;
+
+    const target = document.querySelector<HTMLElement>(
+      `[data-pin-target="${CSS.escape(pending.id)}"]`,
+    );
+    if (!target) return;
+
+    const prefersReducedMotion = window.matchMedia(
+      "(prefers-reduced-motion: reduce)",
+    ).matches;
+
+    if (prefersReducedMotion) {
+      target.animate([{ opacity: 0 }, { opacity: 1 }], {
+        duration: 200,
+        easing: "ease",
+      });
+      return;
+    }
+
+    const targetRect = target.getBoundingClientRect();
+    const dx = pending.rect.left - targetRect.left;
+    const dy = pending.rect.top - targetRect.top;
+
+    target.animate(
+      [
+        { transform: `translate(${dx}px, ${dy}px)`, opacity: 0.7 },
+        { transform: "translate(0, 0)", opacity: 1 },
+      ],
+      {
+        duration: 250,
+        easing: "cubic-bezier(0.23, 1, 0.32, 1)",
+      },
+    );
+  }, [favorites]);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
   const toggleFavorite = (id: string) => {
@@ -184,12 +247,13 @@ export function AppSidebar() {
         <div className="relative flex items-center">
           <RiSearchLine className="pointer-events-none absolute left-2.5 size-4 text-muted-foreground" />
           <Input
+            ref={searchInputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter tools..."
             className="pr-7 pl-8"
           />
-          {query && (
+          {query ? (
             <button
               type="button"
               onClick={() => setQuery("")}
@@ -198,6 +262,10 @@ export function AppSidebar() {
             >
               <RiCloseLine className="size-3.5" />
             </button>
+          ) : (
+            <kbd className="pointer-events-none absolute right-2 inline-flex h-5 shrink-0 items-center justify-center rounded border bg-background/60 px-1.5 font-mono text-[10px] leading-none text-muted-foreground">
+              /
+            </kbd>
           )}
         </div>
       </SidebarHeader>
@@ -229,7 +297,12 @@ export function AppSidebar() {
                       const Icon = TOOL_ICONS[item.id] ?? RiApps2Line;
                       const isFav = favorites.includes(item.id);
                       return (
-                        <SidebarMenuItem key={`${group.label}-${item.id}`}>
+                        <SidebarMenuItem
+                          key={`${group.label}-${item.id}`}
+                          data-pin-target={
+                            group.label === "Pinned" ? item.id : undefined
+                          }
+                        >
                           <SidebarMenuButton
                             isActive={activeTool === item.id}
                             onClick={() => setActiveTool(item.id)}
@@ -243,6 +316,17 @@ export function AppSidebar() {
                               showOnHover={!isFav}
                               onClick={(e) => {
                                 e.stopPropagation();
+                                if (!isFav) {
+                                  const row = e.currentTarget.closest(
+                                    '[data-slot="sidebar-menu-item"]',
+                                  );
+                                  if (row) {
+                                    pendingPinRef.current = {
+                                      id: item.id,
+                                      rect: row.getBoundingClientRect(),
+                                    };
+                                  }
+                                }
                                 toggleFavorite(item.id);
                               }}
                               title={isFav ? "Unpin tool" : "Pin to top"}

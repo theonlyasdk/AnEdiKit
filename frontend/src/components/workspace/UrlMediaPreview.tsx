@@ -18,7 +18,18 @@ interface OEmbedMeta {
   height?: number;
 }
 
+const MAX_OEMBED_CACHE = 50;
 const oembedCache = new Map<string, OEmbedMeta>();
+
+function setOembedCache(key: string, val: OEmbedMeta) {
+  if (oembedCache.has(key)) {
+    oembedCache.delete(key);
+  } else if (oembedCache.size >= MAX_OEMBED_CACHE) {
+    const oldest = oembedCache.keys().next().value;
+    if (oldest !== undefined) oembedCache.delete(oldest);
+  }
+  oembedCache.set(key, val);
+}
 
 function extractYouTubeVideoId(rawUrl: string): string | null {
   try {
@@ -59,29 +70,22 @@ export function UrlMediaPreview({ url }: UrlMediaPreviewProps) {
   const videoId = useMemo(() => extractYouTubeVideoId(trimmed), [trimmed]);
   const playlistId = useMemo(() => extractPlaylistId(trimmed), [trimmed]);
   const isYtMusic = trimmed.includes("music.youtube.com");
+  const isValidTarget = Boolean(trimmed && (videoId || playlistId));
 
-  const [meta, setMeta] = useState<OEmbedMeta | null>(() =>
-    trimmed ? (oembedCache.get(trimmed) ?? null) : null,
-  );
-  const [loading, setLoading] = useState(false);
+  const [fetched, setFetched] = useState<{
+    source: string;
+    meta: OEmbedMeta | null;
+  } | null>(null);
+  const [loadingFor, setLoadingFor] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!trimmed || (!videoId && !playlistId)) {
-      setMeta(null);
-      setLoading(false);
-      return;
-    }
-
-    const cached = oembedCache.get(trimmed);
-    if (cached) {
-      setMeta(cached);
-      setLoading(false);
+    if (!isValidTarget || oembedCache.has(trimmed)) {
       return;
     }
 
     const controller = new AbortController();
     const timer = setTimeout(async () => {
-      setLoading(true);
+      setLoadingFor(trimmed);
       try {
         const res = await fetch(
           `https://www.youtube.com/oembed?url=${encodeURIComponent(trimmed)}&format=json`,
@@ -89,15 +93,15 @@ export function UrlMediaPreview({ url }: UrlMediaPreviewProps) {
         );
         if (!res.ok) throw new Error("oEmbed failed");
         const data = (await res.json()) as OEmbedMeta;
-        oembedCache.set(trimmed, data);
-        setMeta(data);
+        setOembedCache(trimmed, data);
+        setFetched({ source: trimmed, meta: data });
       } catch {
         if (!controller.signal.aborted) {
-          setMeta(null);
+          setFetched({ source: trimmed, meta: null });
         }
       } finally {
         if (!controller.signal.aborted) {
-          setLoading(false);
+          setLoadingFor(null);
         }
       }
     }, 280);
@@ -106,11 +110,16 @@ export function UrlMediaPreview({ url }: UrlMediaPreviewProps) {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [trimmed, videoId, playlistId]);
+  }, [trimmed, isValidTarget]);
 
-  if (!trimmed || (!videoId && !playlistId)) {
+  if (!isValidTarget) {
     return null;
   }
+
+  const meta =
+    oembedCache.get(trimmed) ??
+    (fetched && fetched.source === trimmed ? fetched.meta : null);
+  const loading = loadingFor === trimmed && !meta;
 
   const thumbUrl =
     meta?.thumbnail_url ||

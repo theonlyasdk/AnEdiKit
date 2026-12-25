@@ -1,9 +1,18 @@
 // AnEdiKit - Per-tool ffmpeg command builders (video/audio/queue).
 import { getCachedMediaProbe, probeHasAudio, probeIsAudioOnly } from "./probe_cache.js";
-import { isAudioPath, audioCodecToContainer, resolveDestinationPath, parseTimestampToSeconds } from "./path_helpers.js";
-import { getResolvedHwaccel, mapHardwareEncoder, getHwaccelInputArgs, applyVideoEncoderOptions } from "./hwaccel.js";
+import {
+  isAudioPath,
+  audioCodecToContainer,
+  resolveDestinationPath,
+  parseTimestampToSeconds,
+  readOpt,
+  readSelectOpt,
+  getOverwriteArg,
+} from "./path_helpers.js";
+import { getResolvedHwaccel, getHwaccelInputArgs, applyVideoEncoderOptions } from "./hwaccel.js";
 
-export function buildConvertCommand(inputFile, outputDir, settings = {}) {
+export function buildConvertCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
   const args = [];
   const src = inputFile || "C:\\Users\\User\\Videos\\input_sample.mp4";
   const baseName =
@@ -12,14 +21,13 @@ export function buildConvertCommand(inputFile, outputDir, settings = {}) {
       .pop()
       ?.replace(/\.[^/.]+$/, "") || "output";
 
-  const container =
-    document.getElementById("cvt-container")?.value || "mp4";
-  const scale = document.getElementById("cvt-scale")?.value || "original";
+  const container = readSelectOpt(options, "cvt-container", "mp4");
+  const scale = readSelectOpt(options, "cvt-scale", "original");
 
-  const dst = resolveDestinationPath(`${baseName}_converted.${container}`, settings, src);
+  const dst = resolveDestinationPath(`${baseName}_converted.${container}`, settings, src, options);
 
   // Overwrite flag
-  args.push("-y");
+  args.push(getOverwriteArg(extraParams));
 
   // Hardware acceleration (only for standard video formats, not GIF)
   const hwChoice = getResolvedHwaccel(settings);
@@ -37,8 +45,8 @@ export function buildConvertCommand(inputFile, outputDir, settings = {}) {
   args.push("-i", src);
 
   if (container === "gif") {
-    const fps = document.getElementById("cvt-gif-fps")?.value || "15";
-    const quality = document.getElementById("cvt-gif-quality")?.value || "palettegen";
+    const fps = readSelectOpt(options, "cvt-gif-fps", "15");
+    const quality = readSelectOpt(options, "cvt-gif-quality", "palettegen");
     let scaleFilter = scale !== "original"
       ? (scale.includes(":") ? scale.split(":")[0] : scale)
       : "480";
@@ -54,8 +62,8 @@ export function buildConvertCommand(inputFile, outputDir, settings = {}) {
     }
     args.push("-an");
   } else if (container === "webp") {
-    const fps = document.getElementById("cvt-webp-fps")?.value || "24";
-    const quality = document.getElementById("cvt-webp-quality")?.value || "75";
+    const fps = readSelectOpt(options, "cvt-webp-fps", "24");
+    const quality = readSelectOpt(options, "cvt-webp-quality", "75");
     let vfList = [`fps=${fps}`];
     if (scale !== "original") {
       const [w, h] = scale.split(":");
@@ -70,10 +78,10 @@ export function buildConvertCommand(inputFile, outputDir, settings = {}) {
     }
     args.push("-an");
   } else {
-    const vcodec = document.getElementById("cvt-vcodec")?.value || "libx264";
-    const acodec = document.getElementById("cvt-acodec")?.value || "aac";
-    const crf = document.getElementById("cvt-crf")?.value || "23";
-    const preset = document.getElementById("cvt-preset")?.value || "medium";
+    const vcodec = readSelectOpt(options, "cvt-vcodec", "libx264");
+    const acodec = readSelectOpt(options, "cvt-acodec", "aac");
+    const crf = readSelectOpt(options, "cvt-crf", "23");
+    const preset = readSelectOpt(options, "cvt-preset", "medium");
 
     // Video resolution filter
     if (scale !== "original") {
@@ -120,31 +128,32 @@ export function buildConvertCommand(inputFile, outputDir, settings = {}) {
 }
 
 
-export function buildAudioExtractCommand(inputFile, outputDir, settings = {}) {
-  const args = ["-y"];
+export function buildAudioExtractCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
+  const args = [getOverwriteArg(extraParams)];
   const src = inputFile || "C:\\Users\\User\\Videos\\input_sample.mp4";
   const baseName =
     src
       .split(/[/\\]/)
       .pop()
       ?.replace(/\.[^/.]+$/, "") || "output_audio";
-  const fmt = document.getElementById("aud-format")?.value || "mp3";
-  const bitrate = document.getElementById("aud-bitrate")?.value || "256k";
-  const bitdepth = document.getElementById("aud-bitdepth")?.value || "16";
-  const channels = document.getElementById("aud-channels")?.value || "original";
-  const samplerate = document.getElementById("aud-samplerate")?.value || "original";
-  const volume = document.getElementById("aud-volume")?.value || "none";
+  const fmt = readSelectOpt(options, "aud-format", "mp3");
+  const bitrate = readSelectOpt(options, "aud-bitrate", "256k");
+  const bitdepth = readSelectOpt(options, "aud-bitdepth", "16");
+  const channels = readSelectOpt(options, "aud-channels", "original");
+  const samplerate = readSelectOpt(options, "aud-samplerate", "original");
+  const volume = readSelectOpt(options, "aud-volume", "none");
 
   // Stream Copy (-c:a copy) cannot remux into an incompatible container
   // (e.g. AAC/Opus/FLAC bitstreams into .mp3). Align the destination
   // extension with the source audio codec when it is known via probe.
   let outFmt = fmt;
   if (bitrate === "copy") {
-    const srcCodec = getCachedMediaProbe(src)?.audioCodec;
+    const srcCodec = extraParams?.mediaInfo?.audio_codec ?? getCachedMediaProbe(src)?.audioCodec;
     outFmt = (srcCodec && audioCodecToContainer(srcCodec)) || fmt;
   }
 
-  const dst = resolveDestinationPath(`${baseName}_extracted.${outFmt}`, settings, src);
+  const dst = resolveDestinationPath(`${baseName}_extracted.${outFmt}`, settings, src, options);
 
   args.push("-i", src);
   args.push("-vn");
@@ -213,8 +222,9 @@ export function buildAudioExtractCommand(inputFile, outputDir, settings = {}) {
 }
 
 
-export function buildTrimCommand(inputFile, outputDir, settings = {}) {
-  const args = ["-y"];
+export function buildTrimCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
+  const args = [getOverwriteArg(extraParams)];
   const src = inputFile || "C:\\Users\\User\\Videos\\input_sample.mp4";
   const baseName =
     src
@@ -224,11 +234,11 @@ export function buildTrimCommand(inputFile, outputDir, settings = {}) {
   const ext = (src.split(".").pop() || "mp4").toLowerCase();
   const isAudioOnly = ["mp3", "wav", "flac", "m4a", "ogg", "opus", "wma", "aiff"].includes(ext);
 
-  const start = document.getElementById("trim-start")?.value?.trim() || "00:00:00.000";
-  const end = document.getElementById("trim-end")?.value?.trim() || "00:01:00.000";
-  const mode = document.getElementById("trim-mode")?.value || "copy";
+  const start = readOpt(options, "trim-start", "00:00:00.000").trim() || "00:00:00.000";
+  const end = readOpt(options, "trim-end", "00:01:00.000").trim() || "00:01:00.000";
+  const mode = readSelectOpt(options, "trim-mode", "copy");
 
-  const dst = resolveDestinationPath(`${baseName}_trimmed.${ext}`, settings, src);
+  const dst = resolveDestinationPath(`${baseName}_trimmed.${ext}`, settings, src, options);
 
   if (start && start !== "00:00:00" && start !== "00:00:00.000") {
     args.push("-ss", start);
@@ -269,8 +279,9 @@ export function buildTrimCommand(inputFile, outputDir, settings = {}) {
 }
 
 
-export function buildCompressCommand(inputFile, outputDir, settings = {}) {
-  const args = ["-y"];
+export function buildCompressCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
+  const args = [getOverwriteArg(extraParams)];
   const src = inputFile || "C:\\Users\\User\\Videos\\input_sample.mp4";
   const baseName =
     src
@@ -278,31 +289,52 @@ export function buildCompressCommand(inputFile, outputDir, settings = {}) {
       .pop()
       ?.replace(/\.[^/.]+$/, "") || "output_compressed";
 
-  const preset = document.getElementById("comp-preset")?.value || "discord";
-  const customMbInput = document.getElementById("comp-custom-mb");
-  const customMb = parseFloat(customMbInput?.value) || 24;
-  const scale = document.getElementById("comp-scale")?.value || "original";
-  const vcodec = document.getElementById("comp-vcodec")?.value || "libx264";
+  const preset = readSelectOpt(options, "comp-preset", "discord");
+  const customMb = parseFloat(readOpt(options, "comp-custom-mb", "24")) || 24;
+  const scale = readSelectOpt(options, "comp-scale", "original");
+  const vcodec = readSelectOpt(options, "comp-vcodec", "libx264");
 
-  // Check source file size / duration from media element if available
-  const metaDurationEl = document.getElementById("meta-duration");
+  const probed = extraParams?.mediaInfo ?? getCachedMediaProbe(src);
+  const probedDur = Number(probed?.duration_seconds ?? probed?.duration ?? NaN);
+  const probedSizeMb = Number(probed?.file_size_mb ?? probed?.fileSizeMb ?? NaN);
+
   let durationSec = 120.0;
-  if (metaDurationEl && metaDurationEl.textContent && metaDurationEl.textContent !== "--:--:--") {
-    durationSec = parseTimestampToSeconds(metaDurationEl.textContent) || 120.0;
+  let hasKnownDuration = false;
+  if (Number.isFinite(probedDur) && probedDur > 0) {
+    durationSec = probedDur;
+    hasKnownDuration = true;
+  } else if (!options) {
+    const metaDurationEl = document.getElementById("meta-duration");
+    if (metaDurationEl && metaDurationEl.textContent && metaDurationEl.textContent !== "--:--:--") {
+      const parsedDur = parseTimestampToSeconds(metaDurationEl.textContent);
+      if (parsedDur > 0) {
+        durationSec = parsedDur;
+        hasKnownDuration = true;
+      }
+    }
   }
 
-  const metaSizeEl = document.getElementById("meta-size");
   let srcSizeMb = 48.0;
-  if (metaSizeEl && metaSizeEl.textContent) {
-    const parsedMb = parseFloat(metaSizeEl.textContent);
-    if (!isNaN(parsedMb) && parsedMb > 0) srcSizeMb = parsedMb;
+  let hasKnownSize = false;
+  if (Number.isFinite(probedSizeMb) && probedSizeMb > 0) {
+    srcSizeMb = probedSizeMb;
+    hasKnownSize = true;
+  } else if (!options) {
+    const metaSizeEl = document.getElementById("meta-size");
+    if (metaSizeEl && metaSizeEl.textContent) {
+      const parsedMb = parseFloat(metaSizeEl.textContent);
+      if (!isNaN(parsedMb) && parsedMb > 0) {
+        srcSizeMb = parsedMb;
+        hasKnownSize = true;
+      }
+    }
   }
 
   let targetMb = 24;
   if (preset === "discord") targetMb = 24;
   else if (preset === "discord_nitro") targetMb = 500;
   else if (preset === "whatsapp") targetMb = 15;
-  else if (preset === "email") targetMb = 20;
+  else if (preset === "email") targetMb = options ? 10 : 20;
   else if (preset === "reduce_50") targetMb = Math.max(1, Math.round(srcSizeMb * 0.5));
   else if (preset === "reduce_75") targetMb = Math.max(1, Math.round(srcSizeMb * 0.25));
   else if (preset === "custom") targetMb = customMb;
@@ -312,15 +344,16 @@ export function buildCompressCommand(inputFile, outputDir, settings = {}) {
   const totalBitrateK = Math.floor((targetMb * 8192 * 0.95) / Math.max(1.0, durationSec));
   const videoBitrateK = Math.max(60, totalBitrateK - audioBitrateK);
 
-  // Update estimation readout in UI
-  const estTarget = document.getElementById("comp-est-target");
-  const estVBitrate = document.getElementById("comp-est-vbitrate");
-  const estABitrate = document.getElementById("comp-est-abitrate");
-  if (estTarget) estTarget.textContent = `${targetMb} MB`;
-  if (estVBitrate) estVBitrate.textContent = `~${videoBitrateK.toLocaleString()} kbps`;
-  if (estABitrate) estABitrate.textContent = `${audioBitrateK} kbps`;
+  if (!options) {
+    const estTarget = document.getElementById("comp-est-target");
+    const estVBitrate = document.getElementById("comp-est-vbitrate");
+    const estABitrate = document.getElementById("comp-est-abitrate");
+    if (estTarget) estTarget.textContent = `${targetMb} MB`;
+    if (estVBitrate) estVBitrate.textContent = `~${videoBitrateK.toLocaleString()} kbps`;
+    if (estABitrate) estABitrate.textContent = `${audioBitrateK} kbps`;
+  }
 
-  const dst = resolveDestinationPath(`${baseName}_compressed.mp4`, settings, src);
+  const dst = resolveDestinationPath(`${baseName}_compressed.mp4`, settings, src, options);
 
   const hwChoice = getResolvedHwaccel(settings);
   args.push(...getHwaccelInputArgs(hwChoice));
@@ -359,13 +392,21 @@ export function buildCompressCommand(inputFile, outputDir, settings = {}) {
     args,
     destination: dst,
     duration: durationSec,
+    estimate: {
+      targetMb,
+      videoBitrateK,
+      audioBitrateK,
+      hasKnownDuration,
+      hasKnownSize,
+    },
     fullString: `ffmpeg ${args.map((a) => (a.includes(" ") ? `"${a}"` : a)).join(" ")}`,
   };
 }
 
 
-export function buildCompressAudioCommand(inputFile, outputDir, settings = {}) {
-  const args = ["-y"];
+export function buildCompressAudioCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
+  const args = [getOverwriteArg(extraParams)];
   const src = inputFile || "C:\\Users\\User\\Music\\audio_sample.mp3";
   const baseName =
     src
@@ -373,37 +414,68 @@ export function buildCompressAudioCommand(inputFile, outputDir, settings = {}) {
       .pop()
       ?.replace(/\.[^/.]+$/, "") || "output_compressed_audio";
 
-  const preset = document.getElementById("comp-aud-preset")?.value || "discord";
-  const customMbInput = document.getElementById("comp-aud-custom-mb");
-  const customMb = parseFloat(customMbInput?.value) || 5;
-  const format = document.getElementById("comp-aud-format")?.value || "opus";
-  const bitrateSelect = document.getElementById("comp-aud-bitrate")?.value || "auto";
-  const channels = document.getElementById("comp-aud-channels")?.value || "original";
-  const sampleRate = document.getElementById("comp-aud-samplerate")?.value || "original";
+  const preset = readSelectOpt(options, "comp-aud-preset", "discord");
+  const customMb = parseFloat(readOpt(options, "comp-aud-custom-mb", "5")) || 5;
+  const format = readSelectOpt(options, "comp-aud-format", "opus");
+  const bitrateSelect = readSelectOpt(options, "comp-aud-bitrate", "auto");
+  const channels = readSelectOpt(options, "comp-aud-channels", "original");
+  const sampleRate = readSelectOpt(options, "comp-aud-samplerate", "original");
 
-  // Check source file size / duration from media element if available
-  const metaDurationEl = document.getElementById("meta-duration");
+  const probed = extraParams?.mediaInfo ?? getCachedMediaProbe(src);
+  const probedDur = Number(probed?.duration_seconds ?? probed?.duration ?? NaN);
+  const probedSizeMb = Number(probed?.file_size_mb ?? probed?.fileSizeMb ?? NaN);
+
   let durationSec = 180.0;
-  if (metaDurationEl && metaDurationEl.textContent && metaDurationEl.textContent !== "--:--:--") {
-    durationSec = parseTimestampToSeconds(metaDurationEl.textContent) || 180.0;
+  let hasKnownDuration = false;
+  if (Number.isFinite(probedDur) && probedDur > 0) {
+    durationSec = probedDur;
+    hasKnownDuration = true;
+  } else if (!options) {
+    const metaDurationEl = document.getElementById("meta-duration");
+    if (metaDurationEl && metaDurationEl.textContent && metaDurationEl.textContent !== "--:--:--") {
+      const parsedDur = parseTimestampToSeconds(metaDurationEl.textContent);
+      if (parsedDur > 0) {
+        durationSec = parsedDur;
+        hasKnownDuration = true;
+      }
+    }
   }
 
-  const metaSizeEl = document.getElementById("meta-size");
   let srcSizeMb = 15.0;
-  if (metaSizeEl && metaSizeEl.textContent) {
-    const parsedMb = parseFloat(metaSizeEl.textContent);
-    if (!isNaN(parsedMb) && parsedMb > 0) srcSizeMb = parsedMb;
+  let hasKnownSize = false;
+  if (Number.isFinite(probedSizeMb) && probedSizeMb > 0) {
+    srcSizeMb = probedSizeMb;
+    hasKnownSize = true;
+  } else if (!options) {
+    const metaSizeEl = document.getElementById("meta-size");
+    if (metaSizeEl && metaSizeEl.textContent) {
+      const parsedMb = parseFloat(metaSizeEl.textContent);
+      if (!isNaN(parsedMb) && parsedMb > 0) {
+        srcSizeMb = parsedMb;
+        hasKnownSize = true;
+      }
+    }
   }
 
   let targetMb = 5;
   let targetBitrateK = 64;
 
   if (preset === "discord") {
-    targetBitrateK = 64;
+    if (options) {
+      targetMb = 24;
+      targetBitrateK = Math.min(320, Math.max(16, Math.floor((targetMb * 8192 * 0.95) / Math.max(1.0, durationSec))));
+    } else {
+      targetBitrateK = 64;
+    }
   } else if (preset === "whatsapp") {
-    targetBitrateK = 32;
+    if (options) {
+      targetMb = 15;
+      targetBitrateK = Math.min(320, Math.max(16, Math.floor((targetMb * 8192 * 0.95) / Math.max(1.0, durationSec))));
+    } else {
+      targetBitrateK = 32;
+    }
   } else if (preset === "email") {
-    targetMb = 5;
+    targetMb = options ? 10 : 5;
     targetBitrateK = Math.min(192, Math.max(16, Math.floor((targetMb * 8192 * 0.95) / Math.max(1.0, durationSec))));
   } else if (preset === "reduce_50") {
     targetMb = Math.max(0.5, Math.round(srcSizeMb * 0.5 * 10) / 10);
@@ -411,7 +483,7 @@ export function buildCompressAudioCommand(inputFile, outputDir, settings = {}) {
   } else if (preset === "reduce_75") {
     targetMb = Math.max(0.2, Math.round(srcSizeMb * 0.25 * 10) / 10);
     targetBitrateK = Math.min(128, Math.max(16, Math.floor((targetMb * 8192 * 0.95) / Math.max(1.0, durationSec))));
-  } else if (preset === "custom_mb") {
+  } else if (preset === "custom_mb" || preset === "custom") {
     targetMb = customMb;
     targetBitrateK = Math.min(320, Math.max(16, Math.floor((targetMb * 8192 * 0.95) / Math.max(1.0, durationSec))));
   } else if (preset === "custom_bitrate") {
@@ -430,25 +502,25 @@ export function buildCompressAudioCommand(inputFile, outputDir, settings = {}) {
     targetMb = Math.round(srcSizeMb * 0.6 * channelRatio * rateRatio * 100) / 100 || 0.5;
     targetBitrateK = Math.round((targetMb * 8192) / Math.max(1.0, durationSec));
   } else {
-    // Lossy compressed format
     targetMb = Math.round(((targetBitrateK * durationSec) / 8192) * 100) / 100 || 0.1;
   }
 
-  // Update estimation readout in UI
-  const estTarget = document.getElementById("comp-aud-est-target");
-  const estBitrate = document.getElementById("comp-aud-est-bitrate");
-  const estCodec = document.getElementById("comp-aud-est-codec");
-  if (estTarget) estTarget.textContent = `${targetMb} MB`;
-  if (estBitrate) estBitrate.textContent = format === "flac" ? `~${targetBitrateK} kbps (Lossless)` : `${targetBitrateK} kbps`;
-  if (estCodec) {
-    const codecNames = {
-      opus: "Opus",
-      mp3: "MP3 (LAME)",
-      m4a: "AAC (M4A)",
-      ogg: "OGG Vorbis",
-      flac: "FLAC",
-    };
-    estCodec.textContent = codecNames[format] || format.toUpperCase();
+  if (!options) {
+    const estTarget = document.getElementById("comp-aud-est-target");
+    const estBitrate = document.getElementById("comp-aud-est-bitrate");
+    const estCodec = document.getElementById("comp-aud-est-codec");
+    if (estTarget) estTarget.textContent = `${targetMb} MB`;
+    if (estBitrate) estBitrate.textContent = format === "flac" ? `~${targetBitrateK} kbps (Lossless)` : `${targetBitrateK} kbps`;
+    if (estCodec) {
+      const codecNames = {
+        opus: "Opus",
+        mp3: "MP3 (LAME)",
+        m4a: "AAC (M4A)",
+        ogg: "OGG Vorbis",
+        flac: "FLAC",
+      };
+      estCodec.textContent = codecNames[format] || format.toUpperCase();
+    }
   }
 
   let ext = format;
@@ -458,11 +530,10 @@ export function buildCompressAudioCommand(inputFile, outputDir, settings = {}) {
   else if (format === "ogg") ext = "ogg";
   else if (format === "flac") ext = "flac";
 
-  const dst = resolveDestinationPath(`${baseName}_compressed.${ext}`, settings, src);
+  const dst = resolveDestinationPath(`${baseName}_compressed.${ext}`, settings, src, options);
 
   args.push("-i", src);
 
-  // Audio Codec Selection
   if (format === "opus") {
     args.push("-c:a", "libopus", "-b:a", `${targetBitrateK}k`);
     args.push("-vbr", "on", "-compression_level", "10");
@@ -476,19 +547,16 @@ export function buildCompressAudioCommand(inputFile, outputDir, settings = {}) {
     args.push("-c:a", "flac", "-compression_level", "8");
   }
 
-  // Channels
   if (channels === "1") {
     args.push("-ac", "1");
   } else if (channels === "2") {
     args.push("-ac", "2");
   }
 
-  // Sample Rate
   if (sampleRate !== "original") {
     args.push("-ar", sampleRate);
   }
 
-  // Preserve metadata
   args.push("-map_metadata", "0");
   args.push("-progress", "pipe:1");
   args.push(dst);
@@ -498,12 +566,19 @@ export function buildCompressAudioCommand(inputFile, outputDir, settings = {}) {
     args,
     destination: dst,
     duration: durationSec,
+    estimate: {
+      targetMb,
+      audioBitrateK: targetBitrateK,
+      hasKnownDuration,
+      hasKnownSize,
+    },
     fullString: `ffmpeg ${args.map((a) => (a.includes(" ") ? `"${a}"` : a)).join(" ")}`,
   };
 }
 
 
 export function buildAudioTagsCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
   const src = inputFile || "C:\\Users\\User\\Music\\audio_sample.mp3";
   const ext = (src.split(".").pop() || "mp3").toLowerCase();
   const baseName =
@@ -513,25 +588,25 @@ export function buildAudioTagsCommand(inputFile, outputDir, settings = {}, extra
       ?.replace(/\.[^/.]+$/, "") || "output_tagged";
 
   const defaultOutName = `${baseName}_tagged.${ext}`;
-  const dst = extraParams.customOutPath || resolveDestinationPath(defaultOutName, settings, src);
+  const dst = extraParams.customOutPath || resolveDestinationPath(defaultOutName, settings, src, options);
 
-  const title = extraParams.title !== undefined ? extraParams.title : (document.getElementById("tag-title")?.value?.trim() ?? "");
-  const artist = extraParams.artist !== undefined ? extraParams.artist : (document.getElementById("tag-artist")?.value?.trim() ?? "");
-  const album = extraParams.album !== undefined ? extraParams.album : (document.getElementById("tag-album")?.value?.trim() ?? "");
-  const albumArtist = extraParams.albumArtist !== undefined ? extraParams.albumArtist : (document.getElementById("tag-album-artist")?.value?.trim() ?? "");
-  const track = extraParams.track !== undefined ? extraParams.track : (document.getElementById("tag-track")?.value?.trim() ?? "");
-  const totalTracks = extraParams.totalTracks !== undefined ? extraParams.totalTracks : (document.getElementById("tag-total-tracks")?.value?.trim() ?? "");
-  const disc = extraParams.disc !== undefined ? extraParams.disc : (document.getElementById("tag-disc")?.value?.trim() ?? "");
-  const year = extraParams.year !== undefined ? extraParams.year : (document.getElementById("tag-year")?.value?.trim() ?? "");
-  const genre = extraParams.genre !== undefined ? extraParams.genre : (document.getElementById("tag-genre")?.value?.trim() ?? "");
-  const composer = extraParams.composer !== undefined ? extraParams.composer : (document.getElementById("tag-composer")?.value?.trim() ?? "");
-  const comment = extraParams.comment !== undefined ? extraParams.comment : (document.getElementById("tag-comment")?.value?.trim() ?? "");
+  const title = extraParams.title !== undefined ? extraParams.title : readOpt(options, "tag-title", "").trim();
+  const artist = extraParams.artist !== undefined ? extraParams.artist : readOpt(options, "tag-artist", "").trim();
+  const album = extraParams.album !== undefined ? extraParams.album : readOpt(options, "tag-album", "").trim();
+  const albumArtist = extraParams.albumArtist !== undefined ? extraParams.albumArtist : readOpt(options, "tag-album-artist", "").trim();
+  const track = extraParams.track !== undefined ? extraParams.track : readOpt(options, "tag-track", "").trim();
+  const totalTracks = extraParams.totalTracks !== undefined ? extraParams.totalTracks : readOpt(options, "tag-total-tracks", "").trim();
+  const disc = extraParams.disc !== undefined ? extraParams.disc : readOpt(options, "tag-disc", "").trim();
+  const year = extraParams.year !== undefined ? extraParams.year : readOpt(options, "tag-year", "").trim();
+  const genre = extraParams.genre !== undefined ? extraParams.genre : readOpt(options, "tag-genre", "").trim();
+  const composer = extraParams.composer !== undefined ? extraParams.composer : readOpt(options, "tag-composer", "").trim();
+  const comment = extraParams.comment !== undefined ? extraParams.comment : readOpt(options, "tag-comment", "").trim();
 
   const coverAction = extraParams.coverAction || "keep";
   const coverPath = extraParams.coverPath || "";
   const tempOggMetaPath = extraParams.tempOggMetaPath || "";
 
-  const args = ["-y", "-i", src];
+  const args = [getOverwriteArg(extraParams), "-i", src];
 
   if (coverAction === "replace" && coverPath) {
     if (ext === "ogg" && tempOggMetaPath) {
@@ -628,8 +703,9 @@ export function buildAudioTagsCommand(inputFile, outputDir, settings = {}, extra
 }
 
 
-export function buildLoopDurationCommand(inputFile, outputDir, settings = {}) {
-  const args = ["-y"];
+export function buildLoopDurationCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
+  const args = [getOverwriteArg(extraParams)];
   const src = inputFile || "C:\\Users\\User\\Videos\\sample.mp4";
   const baseName =
     src
@@ -637,26 +713,30 @@ export function buildLoopDurationCommand(inputFile, outputDir, settings = {}) {
       .pop()
       ?.replace(/\.[^/.]+$/, "") || "output_looped";
 
-  const mode = document.getElementById("loop-mode")?.value || "duration";
-  const engine = document.getElementById("loop-engine")?.value || "copy";
-  const audioMode = document.getElementById("loop-audio-mode")?.value || "keep";
-  const container = document.getElementById("loop-container")?.value || "mp4";
-  const vcodec = document.getElementById("loop-vcodec")?.value || "libx264";
+  const mode = readSelectOpt(options, "loop-mode", "duration");
+  const engine = readSelectOpt(options, "loop-engine", "copy");
+  const audioMode = readSelectOpt(options, "loop-audio-mode", "keep");
+  const container = readSelectOpt(options, "loop-container", "mp4");
+  const vcodec = readSelectOpt(options, "loop-vcodec", "libx264");
 
-  // Check source duration from meta element
-  const metaDurationEl = document.getElementById("meta-duration");
+  const probedDur = Number(extraParams?.mediaInfo?.duration_seconds ?? getCachedMediaProbe(src)?.duration ?? NaN);
   let srcDurationSec = 10.0;
-  if (metaDurationEl && metaDurationEl.textContent && metaDurationEl.textContent !== "--:--:--") {
-    srcDurationSec = parseTimestampToSeconds(metaDurationEl.textContent) || 10.0;
+  if (Number.isFinite(probedDur) && probedDur > 0) {
+    srcDurationSec = probedDur;
+  } else if (!options) {
+    const metaDurationEl = document.getElementById("meta-duration");
+    if (metaDurationEl && metaDurationEl.textContent && metaDurationEl.textContent !== "--:--:--") {
+      srcDurationSec = parseTimestampToSeconds(metaDurationEl.textContent) || 10.0;
+    }
   }
 
   let targetDurationSec = 3600;
   let loopCount = 10;
 
   if (mode === "duration") {
-    const hh = parseInt(document.getElementById("loop-target-hh")?.value, 10) || 0;
-    const mm = parseInt(document.getElementById("loop-target-mm")?.value, 10) || 0;
-    const ss = parseInt(document.getElementById("loop-target-ss")?.value, 10) || 0;
+    const hh = parseInt(readOpt(options, "loop-target-hh", "0"), 10) || 0;
+    const mm = parseInt(readOpt(options, "loop-target-mm", "0"), 10) || 0;
+    const ss = parseInt(readOpt(options, "loop-target-ss", "0"), 10) || 0;
     targetDurationSec = Math.max(1, hh * 3600 + mm * 60 + ss);
     loopCount = Math.max(1, Math.ceil(targetDurationSec / Math.max(0.1, srcDurationSec)));
 
@@ -664,7 +744,7 @@ export function buildLoopDurationCommand(inputFile, outputDir, settings = {}) {
     args.push("-t", String(targetDurationSec));
   } else {
     // Repeat count mode
-    loopCount = parseInt(document.getElementById("loop-repeat-count")?.value, 10) || 10;
+    loopCount = parseInt(readOpt(options, "loop-repeat-count", "10"), 10) || 10;
     targetDurationSec = Math.round(srcDurationSec * loopCount);
     args.push("-stream_loop", String(Math.max(0, loopCount - 1)), "-i", src);
   }
@@ -688,7 +768,7 @@ export function buildLoopDurationCommand(inputFile, outputDir, settings = {}) {
   }
 
   const defaultFileName = `${baseName}_looped.${container}`;
-  const dst = resolveDestinationPath(defaultFileName, settings, inputFile);
+  const dst = resolveDestinationPath(defaultFileName, settings, inputFile, options);
 
   args.push("-progress", "pipe:1", dst);
 
@@ -702,10 +782,12 @@ export function buildLoopDurationCommand(inputFile, outputDir, settings = {}) {
 }
 
 
-export function buildMergeCommand(mergeFiles = [], outputDir, settings = {}, concatListPath = null) {
-  const args = ["-y"];
-  const engine = document.getElementById("merge-engine")?.value || "concat_demuxer";
-  const fmt = document.getElementById("merge-format")?.value || "mp4";
+export function buildMergeCommand(mergeFiles = [], outputDir, settings = {}, concatListPath = null, extraParams = {}) {
+  const options = extraParams?.options ?? null;
+  const args = [getOverwriteArg(extraParams)];
+  const rawEngine = readSelectOpt(options, "merge-engine", "concat_demuxer");
+  const engine = rawEngine === "demuxer" ? "concat_demuxer" : rawEngine;
+  const fmt = readSelectOpt(options, "merge-format", "mp4");
   const isAudioOnly = ["mp3", "wav", "flac", "m4a", "ogg"].includes(fmt);
 
   const firstFile = mergeFiles[0] || "merged_output";
@@ -715,7 +797,7 @@ export function buildMergeCommand(mergeFiles = [], outputDir, settings = {}, con
       .pop()
       ?.replace(/\.[^/.]+$/, "") || "merged_output";
 
-  const dst = resolveDestinationPath(`${baseName}_merged.${fmt}`, settings, firstFile);
+  const dst = resolveDestinationPath(`${baseName}_merged.${fmt}`, settings, firstFile, options);
 
   if (engine === "concat_demuxer" && concatListPath) {
     args.push("-f", "concat", "-safe", "0", "-i", concatListPath, "-c", "copy", "-map_metadata", "0");
@@ -805,8 +887,9 @@ export function buildMergeCommand(mergeFiles = [], outputDir, settings = {}, con
 }
 
 
-export function buildMuteReplaceCommand(inputFile, outputDir, settings = {}) {
-  const args = ["-y"];
+export function buildMuteReplaceCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
+  const args = [getOverwriteArg(extraParams)];
   const src = inputFile || "C:\\Users\\User\\Videos\\input_sample.mp4";
   const baseName =
     src
@@ -815,17 +898,31 @@ export function buildMuteReplaceCommand(inputFile, outputDir, settings = {}) {
       ?.replace(/\.[^/.]+$/, "") || "output_video";
   const ext = (src.split(".").pop() || "mp4").toLowerCase();
 
-  const action = document.getElementById("mute-action")?.value || "strip";
+  const rawAction = readSelectOpt(options, "mute-action", "strip");
+  const action = rawAction === "mute" ? "strip" : rawAction;
   const secondAudio =
-    document.getElementById("second-audio-path")?.value?.trim() ||
-    "C:\\Users\\User\\Music\\background_audio.mp3";
-  const vol = document.getElementById("second-audio-vol")?.value || "1.0";
+    readOpt(options, "second-audio-path", "").trim() ||
+    (options ? "" : "C:\\Users\\User\\Music\\background_audio.mp3");
+  const rawVol = readOpt(options, "second-audio-vol", options ? "100" : "1.0");
+  let vol = rawVol || "1.0";
+  if (options && Object.prototype.hasOwnProperty.call(options, "second-audio-vol")) {
+    const numVol = Number(rawVol);
+    if (Number.isFinite(numVol)) {
+      const ratio = numVol / 100;
+      vol = Number.isInteger(ratio) ? ratio.toFixed(1) : String(ratio);
+    }
+  }
 
   let suffix = "_muted";
   if (action === "replace") suffix = "_audio_replaced";
   else if (action === "mix") suffix = "_audio_mixed";
 
-  const dst = resolveDestinationPath(`${baseName}${suffix}.${ext}`, settings, src);
+  const dst = resolveDestinationPath(`${baseName}${suffix}.${ext}`, settings, src, options);
+
+  let validationError = null;
+  if ((action === "replace" || action === "mix") && !secondAudio) {
+    validationError = "Select a secondary audio file to replace or mix audio.";
+  }
 
   args.push("-i", src);
 
@@ -864,6 +961,8 @@ export function buildMuteReplaceCommand(inputFile, outputDir, settings = {}) {
       args.push("-c:v", "copy");
       args.push("-c:a", "aac", "-b:a", "192k");
     }
+  } else {
+    validationError = `Unsupported mute/replace action: ${rawAction}`;
   }
 
   args.push("-map_metadata", "0");
@@ -874,13 +973,15 @@ export function buildMuteReplaceCommand(inputFile, outputDir, settings = {}) {
     executable: "ffmpeg",
     args,
     destination: dst,
+    validationError,
     fullString: `ffmpeg ${args.map((a) => (a.includes(" ") ? `"${a}"` : a)).join(" ")}`,
   };
 }
 
 
-export function buildGifFramesCommand(inputFile, outputDir, settings = {}) {
-  const args = ["-y"];
+export function buildGifFramesCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
+  const args = [getOverwriteArg(extraParams)];
   const src = inputFile || "C:\\Users\\User\\Videos\\input_sample.mp4";
   const baseName =
     src
@@ -888,41 +989,43 @@ export function buildGifFramesCommand(inputFile, outputDir, settings = {}) {
       .pop()
       ?.replace(/\.[^/.]+$/, "") || "output_media";
 
-  const mode = document.getElementById("gif-mode")?.value || "gif_hq";
-  const fps = document.getElementById("gif-fps")?.value || "15";
-  const width = document.getElementById("gif-width")?.value || "480";
-  const start = document.getElementById("gif-start")?.value?.trim() || "00:00:00.000";
-  const dur = parseFloat(document.getElementById("gif-dur")?.value) || 5;
-  const snapFmt = document.getElementById("gif-snap-fmt")?.value || "png";
+  const rawMode = readSelectOpt(options, "gif-mode", "gif_hq");
+  const mode = rawMode === "gif" ? "gif_hq" : rawMode === "frames" ? "frames_seq" : rawMode;
+  const fps = readSelectOpt(options, "gif-fps", "15");
+  const width = readSelectOpt(options, "gif-width", "480");
+  const start = readOpt(options, "gif-start", "00:00:00.000").trim() || "00:00:00.000";
+  const dur = parseFloat(readOpt(options, "gif-dur", "5")) || 5;
+  const snapFmt = readSelectOpt(options, "gif-snap-fmt", "png");
 
   let dst = "";
   let durationSec = dur;
+  let validationError = null;
 
   if (mode === "gif_hq") {
-    dst = resolveDestinationPath(`${baseName}_animated.gif`, settings, src);
+    dst = resolveDestinationPath(`${baseName}_animated.gif`, settings, src, options);
     if (start && start !== "00:00:00" && start !== "00:00:00.000") {
       args.push("-ss", start);
     }
     args.push("-t", dur.toString());
     args.push("-i", src);
 
-    const scaleFilter = width === "original" ? "" : `,scale=${width}:-1:flags=lanczos`;
+    const scaleFilter = width === "original" || width === "-1" ? "" : `,scale=${width}:-1:flags=lanczos`;
     const filter = `[0:v]fps=${fps}${scaleFilter},split[s0][s1];[s0]palettegen=max_colors=256:reserve_transparent=0[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3`;
 
     args.push("-filter_complex", filter);
   } else if (mode === "snapshot") {
-    dst = resolveDestinationPath(`${baseName}_snapshot.${snapFmt}`, settings, src);
+    dst = resolveDestinationPath(`${baseName}_snapshot.${snapFmt}`, settings, src, options);
     durationSec = 1.0;
     if (start && start !== "00:00:00" && start !== "00:00:00.000") {
       args.push("-ss", start);
     }
     args.push("-i", src);
     args.push("-frames:v", "1");
-    if (width !== "original") {
+    if (width !== "original" && width !== "-1") {
       args.push("-vf", `scale=${width}:-1:flags=lanczos`);
     }
   } else if (mode === "frames_seq") {
-    dst = resolveDestinationPath(`${baseName}_frame_%04d.${snapFmt}`, settings, src);
+    dst = resolveDestinationPath(`${baseName}_frame_%04d.${snapFmt}`, settings, src, options);
     if (start && start !== "00:00:00" && start !== "00:00:00.000") {
       args.push("-ss", start);
     }
@@ -930,7 +1033,12 @@ export function buildGifFramesCommand(inputFile, outputDir, settings = {}) {
       args.push("-t", dur.toString());
     }
     args.push("-i", src);
-    args.push("-vf", `fps=${fps}${width !== "original" ? `,scale=${width}:-1:flags=lanczos` : ""}`);
+    args.push("-vf", `fps=${fps}${width !== "original" && width !== "-1" ? `,scale=${width}:-1:flags=lanczos` : ""}`);
+  } else {
+    validationError = `Unsupported GIF/Frames export mode: ${rawMode}`;
+    if (!options) {
+      throw new Error(validationError);
+    }
   }
 
   args.push("-progress", "pipe:1");
@@ -941,13 +1049,15 @@ export function buildGifFramesCommand(inputFile, outputDir, settings = {}) {
     args,
     destination: dst,
     duration: durationSec,
+    validationError,
     fullString: `ffmpeg ${args.map((a) => (a.includes(" ") ? `"${a}"` : a)).join(" ")}`,
   };
 }
 
 
-export function buildCustomCommand(inputFile, outputDir, settings = {}) {
-  const args = ["-y"];
+export function buildCustomCommand(inputFile, outputDir, settings = {}, extraParams = {}) {
+  const options = extraParams?.options ?? null;
+  const args = [getOverwriteArg(extraParams)];
   const src = inputFile || "C:\\Users\\User\\Videos\\input_sample.mp4";
   const baseName =
     src
@@ -955,9 +1065,9 @@ export function buildCustomCommand(inputFile, outputDir, settings = {}) {
       .pop()
       ?.replace(/\.[^/.]+$/, "") || "output_custom";
 
-  const ext = document.getElementById("custom-ext")?.value || "mp4";
-  const customArgsStr = document.getElementById("custom-args")?.value?.trim() || "";
-  const dst = resolveDestinationPath(`${baseName}_custom.${ext}`, settings, src);
+  const ext = readSelectOpt(options, "custom-ext", "mp4");
+  const customArgsStr = readOpt(options, "custom-args", "").trim();
+  const dst = resolveDestinationPath(`${baseName}_custom.${ext}`, settings, src, options);
 
   args.push("-i", src);
 

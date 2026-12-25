@@ -3,10 +3,13 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AudioMetadataInfo,
+  DefaultDirs,
   HardwareInfo,
   MediaInfo,
   PlaylistVideo,
   TauriEventMap,
+  YtdlpArchiveInfo,
+  YtdlpFormatsResult,
 } from "@/types/tauri";
 
 export function isTauriRuntime(): boolean {
@@ -15,6 +18,15 @@ export function isTauriRuntime(): boolean {
 
 export function toAssetUrl(filePath: string): string {
   if (!filePath) return "";
+  if (
+    filePath.startsWith("data:") ||
+    filePath.startsWith("blob:") ||
+    filePath.startsWith("http://") ||
+    filePath.startsWith("https://") ||
+    filePath.startsWith("asset:")
+  ) {
+    return filePath;
+  }
   if (!isTauriRuntime()) return filePath;
   return convertFileSrc(filePath);
 }
@@ -44,6 +56,9 @@ export const tauriApi = {
     }),
   checkFileExists: (filePath: string) =>
     invoke<boolean>("check_file_exists", { filePath }),
+  checkFilesExist: (paths: string[]) =>
+    invoke<string[]>("check_files_exist", { paths }),
+  getDefaultDirs: () => invoke<DefaultDirs>("get_default_dirs"),
   readImageData: (filePath: string) =>
     invoke<string>("read_image_data", { filePath }),
   writeTempTextFile: (filename: string, content: string) =>
@@ -74,6 +89,7 @@ export const tauriApi = {
       filePath,
       numSamples: numSamples ?? null,
     }),
+  cancelAudioPeaks: () => invoke<void>("cancel_audio_peaks"),
   extractActionFrame: (filePath: string, durationSeconds?: number) =>
     invoke<string>("extract_action_frame", {
       filePath,
@@ -93,21 +109,35 @@ export const tauriApi = {
     invoke<string>("extract_timeline_frame", { filePath, timestampSeconds }),
   fetchPlaylistVideos: (url: string) =>
     invoke<PlaylistVideo[]>("fetch_playlist_videos", { url }),
+  listYtdlpFormats: (url: string, extraArgs?: string[]) =>
+    invoke<YtdlpFormatsResult>("list_ytdlp_formats", {
+      url,
+      extraArgs: extraArgs ?? null,
+    }),
+  getYtdlpArchiveInfo: (archivePath: string) =>
+    invoke<YtdlpArchiveInfo>("get_ytdlp_archive_info", { archivePath }),
+  clearYtdlpArchive: (archivePath: string) =>
+    invoke<void>("clear_ytdlp_archive", { archivePath }),
 
   // Jobs
   executeFfmpeg: (
     args: string[],
     durationSeconds?: number,
     ffmpegPath?: string,
+    jobId?: string,
+    cleanupPaths?: string[],
   ) =>
-    invoke<void>("execute_ffmpeg", {
+    invoke<string>("execute_ffmpeg", {
       args,
       durationSeconds: durationSeconds ?? null,
       ffmpegPath: ffmpegPath ?? null,
+      jobId: jobId ?? null,
+      cleanupPaths: cleanupPaths ?? null,
     }),
-  executeYtdlp: (args: string[]) => invoke<void>("execute_ytdlp", { args }),
-  executeImageAi: (task: string, params: string) =>
-    invoke<void>("execute_image_ai", { task, params }),
+  executeYtdlp: (args: string[], jobId?: string) =>
+    invoke<string>("execute_ytdlp", { args, jobId: jobId ?? null }),
+  executeImageAi: (task: string, params: string, jobId?: string) =>
+    invoke<string>("execute_image_ai", { task, params, jobId: jobId ?? null }),
   cancelFfmpeg: () => invoke<void>("cancel_ffmpeg"),
   cancelJob: () => invoke<void>("cancel_job"),
   isJobActive: () => invoke<boolean>("is_job_active"),
@@ -116,13 +146,25 @@ export const tauriApi = {
   // PDF
   renderPdfPages: (filePath: string) =>
     invoke<string[]>("render_pdf_pages", { filePath }),
+  renderPdfPageRange: (
+    filePath: string,
+    startPage: number,
+    endPage: number,
+    scale?: number,
+  ) =>
+    invoke<string[]>("render_pdf_page_range", {
+      filePath,
+      startPage,
+      endPage,
+      scale: scale ?? null,
+    }),
   getPdfInfo: (filePath: string) =>
     invoke<Record<string, unknown>>("get_pdf_info", { filePath }),
   installPdfDependencies: () => invoke<string>("install_pdf_dependencies"),
 
   // Tools Manager
-  checkToolVersions: () =>
-    invoke<Record<string, string>>("check_tool_versions"),
+  checkToolVersions: (force?: boolean) =>
+    invoke<Record<string, string>>("check_tool_versions", { force: force ?? null }),
   updateTool: (toolName: string) =>
     invoke<string>("update_tool", { toolName }),
   deleteTool: (toolName: string) =>

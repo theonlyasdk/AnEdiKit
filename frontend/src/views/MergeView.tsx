@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   RiAddLine,
   RiArrowDownLine,
@@ -15,13 +15,19 @@ import { CommandPreviewBar } from "@/components/workspace/CommandPreviewBar";
 import { LogDrawer } from "@/components/workspace/LogDrawer";
 import { OutputTargetCard } from "@/components/workspace/OutputTargetCard";
 import { useJobExecutor } from "@/hooks/useJobExecutor";
-import { buildToolCommand } from "@/lib/commandAdapter";
+import { applyOverwriteFlag, buildToolCommand } from "@/lib/commandAdapter";
+import {
+  canAcquireForegroundJob,
+  checkOverwriteBeforeRun,
+  createJobId,
+} from "@/lib/jobRunner";
 import { getSmartOutputDirForTool } from "@/lib/smartOutputDir";
 import { tauriApi } from "@/lib/tauri";
 import { useJobStore } from "@/stores/useJobStore";
 import { useMediaStore } from "@/stores/useMediaStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
 import { useToolParamsStore } from "@/stores/useToolParamsStore";
+import { getCachedMediaProbe, setCachedMediaProbe } from "@core/commands.js";
 import { cn } from "@/lib/utils";
 
 export function MergeView() {
@@ -47,6 +53,18 @@ export function MergeView() {
     [defaults, paramsByTool],
   );
 
+  useEffect(() => {
+    const onNativeDrop = (e: Event) => {
+      if (isRunning) return;
+      const paths = (e as CustomEvent<{ paths?: string[] }>).detail?.paths ?? [];
+      if (paths.length > 0) {
+        setMergeFiles([...mergeFiles, ...paths]);
+      }
+    };
+    window.addEventListener("anedikit:native-drop", onNativeDrop);
+    return () => window.removeEventListener("anedikit:native-drop", onNativeDrop);
+  }, [isRunning, mergeFiles, setMergeFiles]);
+
   const handleAddFiles = async () => {
     const picked = await tauriApi.pickFiles("media");
     if (picked?.length) {
@@ -66,8 +84,11 @@ export function MergeView() {
     setMergeFiles(mergeFiles.filter((_, i) => i !== idx));
   };
 
+  const rawOutDir = outputDirByTool["merge"];
   const effectiveOutDir =
-    outputDirByTool["merge"] || getSmartOutputDirForTool("merge", settings.outputDir);
+    rawOutDir !== undefined && rawOutDir.trim() !== ""
+      ? rawOutDir.trim()
+      : getSmartOutputDirForTool("merge", settings.outputDir);
   const built = useMemo(
     () =>
       buildToolCommand(
@@ -82,14 +103,75 @@ export function MergeView() {
   );
 
   const handleExecute = async () => {
+    if (!canAcquireForegroundJob()) return;
     if (mergeFiles.length < 2) return;
+
+    const overwriteCheck = await checkOverwriteBeforeRun(
+      built.destination ? [built.destination] : [],
+      settings.promptOverwrite,
+      false,
+    );
+    if (!overwriteCheck.proceed) return;
+
     clearLogs();
-    startJob("merge", built.destination ?? null);
+    const jobId = createJobId();
+    const ffmpegBin =
+      settings.ffmpegBin !== "ffmpeg (System PATH)" ? settings.ffmpegBin : undefined;
+    const engine = String(params["merge-engine"] ?? "demuxer");
+    let concatListPath: string | undefined;
+
     try {
-      await tauriApi.executeFfmpeg(built.args);
+      if (engine === "demuxer" || engine === "concat_demuxer") {
+        const listBody = mergeFiles
+          .map((p) => `file '${p.replace(/'/g, "'\\''")}'`)
+          .join("\n");
+        concatListPath = await tauriApi.writeTempTextFile(
+          `anedikit_concat_${jobId}.txt`,
+          listBody,
+        );
+      } else {
+        await Promise.all(
+          mergeFiles.map(async (file) => {
+            if (!getCachedMediaProbe(file)) {
+              try {
+                const info = await tauriApi.getMediaInfo(file);
+                setCachedMediaProbe(file, info as unknown as Record<string, unknown>);
+              } catch {
+                // ignore probe failures; builder keeps safe fallback
+              }
+            }
+          }),
+        );
+      }
+
+      const freshBuilt = buildToolCommand(
+        "merge",
+        mergeFiles[0] || "",
+        effectiveOutDir,
+        settings,
+        params,
+        { mergeFiles, concatListPath },
+      );
+
+      const finalArgs = applyOverwriteFlag(
+        freshBuilt.args,
+        overwriteCheck.overwriteAllowed || !settings.promptOverwrite,
+      );
+
+      const started = startJob("merge", freshBuilt.destination ?? null, jobId);
+      if (!started) return;
+
+      await tauriApi.executeFfmpeg(
+        finalArgs,
+        undefined,
+        ffmpegBin,
+        jobId,
+        concatListPath ? [concatListPath] : undefined,
+      );
     } catch (err) {
       useJobStore.getState().appendLog(`Error: ${String(err)}`);
       useJobStore.getState().finishJob({
+        job_id: jobId,
         success: false,
         exit_code: -1,
         message: String(err),
@@ -175,6 +257,8 @@ export function MergeView() {
                       size="icon-xs"
                       disabled={idx === 0}
                       onClick={() => move(idx, -1)}
+                      aria-label={`Move ${file.split(/[/\\]/).pop()} up`}
+                      title="Move up"
                     >
                       <RiArrowUpLine />
                     </Button>
@@ -183,10 +267,18 @@ export function MergeView() {
                       size="icon-xs"
                       disabled={idx === mergeFiles.length - 1}
                       onClick={() => move(idx, 1)}
+                      aria-label={`Move ${file.split(/[/\\]/).pop()} down`}
+                      title="Move down"
                     >
                       <RiArrowDownLine />
                     </Button>
-                    <Button variant="ghost" size="icon-xs" onClick={() => remove(idx)}>
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      onClick={() => remove(idx)}
+                      aria-label={`Remove ${file.split(/[/\\]/).pop()}`}
+                      title="Remove clip"
+                    >
                       <RiCloseLine />
                     </Button>
                   </div>

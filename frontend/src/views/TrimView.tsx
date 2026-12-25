@@ -7,14 +7,19 @@ import { LogDrawer } from "@/components/workspace/LogDrawer";
 import { MediaInputCard } from "@/components/workspace/MediaInputCard";
 import { OutputTargetCard } from "@/components/workspace/OutputTargetCard";
 import { useJobExecutor } from "@/hooks/useJobExecutor";
-import { buildToolCommand } from "@/lib/commandAdapter";
+import { applyOverwriteFlag, buildToolCommand } from "@/lib/commandAdapter";
+import {
+  canAcquireForegroundJob,
+  checkOverwriteBeforeRun,
+  createJobId,
+} from "@/lib/jobRunner";
 import { getSmartOutputDirForTool } from "@/lib/smartOutputDir";
-import { tauriApi } from "@/lib/tauri";
+import { isTauriRuntime, tauriApi } from "@/lib/tauri";
 import { useJobStore } from "@/stores/useJobStore";
 import { useMediaStore } from "@/stores/useMediaStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
 import { useToolParamsStore } from "@/stores/useToolParamsStore";
-import { generateSyntheticWaveform } from "@core/waveform.js";
+import { formatSecondsToTimestamp, parseTimestampToSeconds } from "@core/commands.js";
 
 export function TrimView() {
   const inputFile = useMediaStore((s) => s.inputFile);
@@ -29,12 +34,18 @@ export function TrimView() {
   const clearLogs = useJobStore((s) => s.clearLogs);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [peaks, setPeaks] = useState<number[]>([]);
+  const [peaksState, setPeaksState] = useState<{
+    file: string;
+    peaks: number[];
+    unavailable: boolean;
+  }>({ file: "", peaks: [], unavailable: false });
 
   const defaults = useMemo(
     () => ({
       "trim-start": "00:00:00",
-      "trim-end": mediaInfo?.duration_string || "00:00:30",
+      "trim-end": mediaInfo?.duration_string && mediaInfo.duration_string !== "--:--:--"
+        ? mediaInfo.duration_string
+        : "00:00:30",
       "trim-mode": "copy",
     }),
     [mediaInfo?.duration_string],
@@ -47,23 +58,35 @@ export function TrimView() {
   );
 
   useEffect(() => {
-    if (!inputFile) {
-      setPeaks([]);
+    if (!inputFile || !isTauriRuntime()) {
       return;
     }
     let cancelled = false;
     tauriApi
       .extractAudioPeaks(inputFile, 120)
       .then((res) => {
-        if (!cancelled) setPeaks(res);
+        if (!cancelled) {
+          setPeaksState({ file: inputFile, peaks: res, unavailable: res.length === 0 });
+        }
       })
       .catch(() => {
-        if (!cancelled) setPeaks(generateSyntheticWaveform(inputFile, 120));
+        if (!cancelled) {
+          setPeaksState({ file: inputFile, peaks: [], unavailable: true });
+        }
       });
     return () => {
       cancelled = true;
+      tauriApi.cancelAudioPeaks().catch(() => {});
     };
   }, [inputFile]);
+
+  const peaks = useMemo(
+    () => (inputFile && peaksState.file === inputFile ? peaksState.peaks : []),
+    [inputFile, peaksState],
+  );
+  const waveformUnavailable = Boolean(
+    inputFile && peaksState.file === inputFile && peaksState.unavailable,
+  );
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -82,22 +105,92 @@ export function TrimView() {
     });
   }, [peaks]);
 
+  // Clamp trim-end to known duration when switching to a shorter clip
+  const prevClipRef = useRef<string>("");
+  useEffect(() => {
+    if (
+      inputFile &&
+      mediaInfo?.file_path === inputFile &&
+      mediaInfo.duration_seconds > 0 &&
+      prevClipRef.current !== inputFile
+    ) {
+      prevClipRef.current = inputFile;
+      const endSec = parseTimestampToSeconds(String(params["trim-end"] ?? ""));
+      const startSec = parseTimestampToSeconds(String(params["trim-start"] ?? ""));
+      if (!Number.isFinite(endSec) || endSec > mediaInfo.duration_seconds + 0.5 || endSec <= startSec) {
+        setToolParam("trim", "trim-start", "00:00:00");
+        setToolParam("trim", "trim-end", formatSecondsToTimestamp(mediaInfo.duration_seconds));
+      }
+    }
+  }, [inputFile, mediaInfo, params, setToolParam]);
+
+  const startStr = String(params["trim-start"] ?? "00:00:00");
+  const endStr = String(params["trim-end"] ?? "00:00:30");
+  const startSec = parseTimestampToSeconds(startStr);
+  const endSec = parseTimestampToSeconds(endStr);
+
+  const rangeValidationError = useMemo(() => {
+    if (!inputFile) return null;
+    if (!Number.isFinite(startSec) || startSec < 0) {
+      return "Start time must be a valid non-negative timestamp.";
+    }
+    if (!Number.isFinite(endSec) || endSec <= startSec) {
+      return "End time must be greater than Start time.";
+    }
+    if (
+      mediaInfo?.duration_seconds &&
+      mediaInfo.duration_seconds > 0 &&
+      endSec > mediaInfo.duration_seconds + 0.5
+    ) {
+      return `End time exceeds media duration (${mediaInfo.duration_string}).`;
+    }
+    return null;
+  }, [inputFile, startSec, endSec, mediaInfo]);
+
+  const rawOutDir = outputDirByTool["trim"];
   const effectiveOutDir =
-    outputDirByTool["trim"] || getSmartOutputDirForTool("trim", settings.outputDir);
+    rawOutDir !== undefined && rawOutDir.trim() !== ""
+      ? rawOutDir.trim()
+      : getSmartOutputDirForTool("trim", settings.outputDir);
   const built = useMemo(
     () => buildToolCommand("trim", inputFile, effectiveOutDir, settings, params),
     [inputFile, effectiveOutDir, settings, params],
   );
 
   const handleExecute = async () => {
-    if (!inputFile) return;
+    if (!canAcquireForegroundJob()) return;
+    if (!inputFile || rangeValidationError) return;
+
+    const overwriteCheck = await checkOverwriteBeforeRun(
+      built.destination ? [built.destination] : [],
+      settings.promptOverwrite,
+      false,
+    );
+    if (!overwriteCheck.proceed) return;
+
+    const finalArgs = applyOverwriteFlag(
+      built.args,
+      overwriteCheck.overwriteAllowed || !settings.promptOverwrite,
+    );
+    const ffmpegBin =
+      settings.ffmpegBin !== "ffmpeg (System PATH)" ? settings.ffmpegBin : undefined;
+
     clearLogs();
-    startJob("trim", built.destination ?? null);
+    const jobId = createJobId();
+    const started = startJob("trim", built.destination ?? null, jobId);
+    if (!started) return;
+
     try {
-      await tauriApi.executeFfmpeg(built.args, mediaInfo?.duration_seconds);
+      await tauriApi.executeFfmpeg(
+        finalArgs,
+        built.duration ?? mediaInfo?.duration_seconds,
+        ffmpegBin,
+        jobId,
+      );
     } catch (err) {
       useJobStore.getState().appendLog(`Error: ${String(err)}`);
       useJobStore.getState().finishJob({
+        job_id: jobId,
         success: false,
         exit_code: -1,
         message: String(err),
@@ -106,8 +199,8 @@ export function TrimView() {
   };
 
   useJobExecutor({
-    canExecute: Boolean(inputFile),
-    disabledReason: "Select a media file to trim",
+    canExecute: Boolean(inputFile && !rangeValidationError),
+    disabledReason: rangeValidationError || "Select a media file to trim",
     onExecute: handleExecute,
     onCancel: () => tauriApi.cancelFfmpeg().catch(() => {}),
   });
@@ -117,10 +210,7 @@ export function TrimView() {
     const rect = e.currentTarget.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     const secs = Math.round(ratio * mediaInfo.duration_seconds);
-    const hh = String(Math.floor(secs / 3600)).padStart(2, "0");
-    const mm = String(Math.floor((secs % 3600) / 60)).padStart(2, "0");
-    const ss = String(secs % 60).padStart(2, "0");
-    const formatted = `${hh}:${mm}:${ss}`;
+    const formatted = formatSecondsToTimestamp(secs).split(".")[0];
     if (e.shiftKey) {
       setToolParam("trim", "trim-end", formatted);
     } else {
@@ -146,7 +236,11 @@ export function TrimView() {
             <canvas ref={canvasRef} width={720} height={56} className="h-14 w-full" />
             {peaks.length === 0 && (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-muted-foreground">
-                Select a media file to render audio waveform
+                {!inputFile
+                  ? "Select a media file to render audio waveform"
+                  : waveformUnavailable
+                    ? "Waveform unavailable (no audio stream or decode failed) — enter timestamps below"
+                    : "Decoding audio waveform..."}
               </div>
             )}
           </div>
@@ -155,14 +249,14 @@ export function TrimView() {
             <InputField
               id="trim-start"
               label="Start Time"
-              value={String(params["trim-start"] ?? "00:00:00")}
+              value={startStr}
               onChange={(v) => setToolParam("trim", "trim-start", v)}
               placeholder="00:00:00"
             />
             <InputField
               id="trim-end"
               label="End Time"
-              value={String(params["trim-end"] ?? "00:00:30")}
+              value={endStr}
               onChange={(v) => setToolParam("trim", "trim-end", v)}
               placeholder="00:00:30"
             />
@@ -177,6 +271,9 @@ export function TrimView() {
               ]}
             />
           </FieldGroup>
+          {rangeValidationError && (
+            <span className="text-xs text-destructive">{rangeValidationError}</span>
+          )}
         </section>
       </fieldset>
 

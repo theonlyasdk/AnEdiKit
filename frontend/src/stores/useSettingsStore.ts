@@ -13,6 +13,8 @@ export interface AppSettings {
   enableUserKits: boolean;
   showMediaPreview: boolean;
   useSystemTitlebar: boolean;
+  autoUpdateTools: boolean;
+  showToolDescriptions: boolean;
   hideScrollbarsOnHover: boolean;
   customFont: string;
   hwAccel: string;

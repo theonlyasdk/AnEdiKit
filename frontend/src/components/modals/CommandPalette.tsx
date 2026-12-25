@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   RiApps2Line,
   RiMoonLine,
@@ -48,20 +48,22 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const setActiveTool = useNavigationStore((s) => s.setActiveTool);
   const executor = useJobStore((s) => s.executor);
+  const isRunning = useJobStore((s) => s.isRunning);
   const { setTheme } = useTheme();
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
 
-  useEffect(() => {
-    if (open) {
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
       setQuery("");
       setActiveIdx(0);
     }
-  }, [open]);
+    onOpenChange(nextOpen);
+  };
 
   const items = useMemo<PaletteItem[]>(() => {
     const actions: PaletteItem[] = [
-      ...(executor?.canExecute
+      ...(!isRunning && executor?.canExecute
         ? [
             {
               key: "act-run",
@@ -153,10 +155,10 @@ export function CommandPalette({
         i.desc.toLowerCase().includes(q) ||
         i.category.toLowerCase().includes(q),
     );
-  }, [query, executor, onOpenToolsManager, setTheme, setActiveTool]);
+  }, [query, executor, isRunning, onOpenToolsManager, setTheme, setActiveTool]);
 
   const handleRun = (item: PaletteItem) => {
-    onOpenChange(false);
+    handleOpenChange(false);
     item.run();
   };
 
@@ -174,8 +176,9 @@ export function CommandPalette({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
+        disableAnimation
         showCloseButton={false}
         className="top-1.5 w-full translate-y-0 gap-2 overflow-hidden bg-popover/90 px-2.5 pt-2.5 pb-0 shadow-2xl backdrop-blur-md sm:max-w-lg"
       >

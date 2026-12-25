@@ -11,6 +11,7 @@ export function setCachedMediaProbe(filePath, info = {}) {
     audioCodec: info.audio_codec ?? info.audioCodec ?? null,
     videoCodec: info.video_codec ?? info.videoCodec ?? null,
     duration: Number(info.duration_seconds ?? info.duration ?? NaN),
+    fileSizeMb: Number(info.file_size_mb ?? info.fileSizeMb ?? NaN),
   });
 }
 

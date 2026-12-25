@@ -35,6 +35,7 @@ pub struct AudioMetadataInfo {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ProgressPayload {
+    pub job_id: Option<String>,
     pub time: String,
     pub eta: Option<String>,
     pub fps: String,
@@ -48,6 +49,7 @@ pub struct ProgressPayload {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LogPayload {
+    pub job_id: Option<String>,
     pub line: String,
 }
 
@@ -84,9 +86,23 @@ pub struct HardwareInfo {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct FinishPayload {
+    pub job_id: Option<String>,
     pub success: bool,
     pub exit_code: i32,
     pub message: String,
+    pub output_path: Option<String>,
+    pub cancelled: bool,
+    pub result_json: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct DefaultDirs {
+    pub home: String,
+    pub videos: String,
+    pub music: String,
+    pub pictures: String,
+    pub documents: String,
+    pub downloads: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -105,4 +121,30 @@ pub struct ToolVersionsInfo {
     pub deno_installed: String,
     pub ffmpeg_installed: String,
     pub ffprobe_installed: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct YtdlpFormatEntry {
+    pub id: String,
+    pub ext: String,
+    pub resolution: String,
+    pub note: String,
+    pub is_storyboard: bool,
+    pub is_video_only: bool,
+    pub is_audio_only: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct YtdlpFormatsResult {
+    pub url: String,
+    pub formats: Vec<YtdlpFormatEntry>,
+    pub raw_output: String,
+    pub warnings: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct YtdlpArchiveInfo {
+    pub count: usize,
+    pub ids: Vec<String>,
 }

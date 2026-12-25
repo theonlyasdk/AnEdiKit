@@ -1,5 +1,7 @@
-import { useMemo, useState } from "react";
-import { RiMagicLine, RiPlayList2Line } from "@remixicon/react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { RiAlertLine, RiDeleteBinLine, RiMagicLine, RiPlayList2Line } from "@remixicon/react";
+import { FormatUnavailableDialog } from "@/components/modals/FormatUnavailableDialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { FieldGroup } from "@/components/ui/field";
@@ -13,17 +15,25 @@ import { Separator } from "@/components/ui/separator";
 import { CommandPreviewBar } from "@/components/workspace/CommandPreviewBar";
 import { LogDrawer } from "@/components/workspace/LogDrawer";
 import { OutputTargetCard } from "@/components/workspace/OutputTargetCard";
+import { PlaylistTrackerCard } from "@/components/workspace/PlaylistTrackerCard";
 import { UrlMediaPreview } from "@/components/workspace/UrlMediaPreview";
 import { useJobExecutor } from "@/hooks/useJobExecutor";
 import { buildToolCommand } from "@/lib/commandAdapter";
+import { canAcquireForegroundJob, createJobId } from "@/lib/jobRunner";
+import { formatResumeSummary } from "@/lib/playlistResume";
 import { getSmartOutputDirForTool } from "@/lib/smartOutputDir";
 import { tauriApi } from "@/lib/tauri";
+import { cn } from "@/lib/utils";
+import { analyzeFormatUnavailable } from "@/lib/ytdlpFormatError";
 import { useJobStore } from "@/stores/useJobStore";
 import { useMediaStore } from "@/stores/useMediaStore";
+import { useNavigationStore } from "@/stores/useNavigationStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
 import { useToolParamsStore } from "@/stores/useToolParamsStore";
-import type { PlaylistVideo } from "@/types/tauri";
-import { fixYoutubeUrl } from "@core/ytdlp_url.js";
+import { getOutdatedToolIds, useToolsStore } from "@/stores/useToolsStore";
+import type { PlaylistVideo, YtdlpArchiveInfo } from "@/types/tauri";
+import { getPlaylistArchivePath } from "@core/commands.js";
+import { fixYoutubeUrl, isPlaylistOrAlbumUrl } from "@core/ytdlp_url.js";
 
 interface YtDlpToolViewProps {
   toolId: string;
@@ -36,15 +46,52 @@ export function YtDlpToolView({ toolId }: YtDlpToolViewProps) {
   const getToolParams = useToolParamsStore((s) => s.getToolParams);
   const setToolParam = useToolParamsStore((s) => s.setToolParam);
   const isRunning = useJobStore((s) => s.isRunning);
+  const activeToolId = useJobStore((s) => s.activeToolId);
+  const progress = useJobStore((s) => s.progress);
+  const lastFinish = useJobStore((s) => s.lastFinish);
+  const logs = useJobStore((s) => s.logs);
+  const playlistRun = useJobStore((s) => s.playlistRun);
+  const pendingPlaylistResume = useJobStore((s) => s.pendingPlaylistResume);
   const startJob = useJobStore((s) => s.startJob);
+  const startPlaylistRun = useJobStore((s) => s.startPlaylistRun);
+  const clearPlaylistRun = useJobStore((s) => s.clearPlaylistRun);
+  const clearPendingResume = useJobStore((s) => s.clearPendingResume);
   const clearLogs = useJobStore((s) => s.clearLogs);
+  const setActiveTool = useNavigationStore((s) => s.setActiveTool);
+  const versions = useToolsStore((s) => s.versions);
+  const latestVersions = useToolsStore((s) => s.latestVersions);
+  const loadingLocal = useToolsStore((s) => s.loadingLocal);
 
-  const [playlistVideos, setPlaylistVideos] = useState<PlaylistVideo[]>([]);
-  const [selectedIndices, setSelectedIndices] = useState<number[]>([]);
+  const isDownloading = isRunning && activeToolId === toolId;
+
+  const [lastAttempt, setLastAttempt] = useState<{
+    jobId: string;
+    toolId: string;
+    targetUrl: string;
+    args: string[];
+    destination: string;
+  } | null>(null);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const autoPromptedJobIdRef = useRef<string | null>(null);
+
+  const [playlistState, setPlaylistState] = useState<{
+    fetchedForUrl: string;
+    items: PlaylistVideo[];
+    selectedIndices: number[];
+    error: string | null;
+  }>({ fetchedForUrl: "", items: [], selectedIndices: [], error: null });
   const [fetchingPlaylist, setFetchingPlaylist] = useState(false);
+  const [archiveInfo, setArchiveInfo] = useState<YtdlpArchiveInfo>({
+    count: 0,
+    ids: [],
+  });
+  const fetchSeqRef = useRef(0);
 
+  const rawOutDir = outputDirByTool[toolId];
   const effectiveOutDir =
-    outputDirByTool[toolId] || getSmartOutputDirForTool(toolId, settings.outputDir);
+    rawOutDir !== undefined && rawOutDir.trim() !== ""
+      ? rawOutDir.trim()
+      : getSmartOutputDirForTool(toolId, settings.outputDir);
 
   const defaults = useMemo(
     () => ({
@@ -67,6 +114,8 @@ export function YtDlpToolView({ toolId }: YtDlpToolViewProps) {
       "dl-audio-embed-meta": true,
       "dl-playlist-mode": "video",
       "dl-playlist-items": "",
+      "dl-playlist-folder": true,
+      "dl-playlist-skip-downloaded": true,
       "dl-playlist-autonumber": true,
       "dl-playlist-ignore-errors": true,
       "dl-sub-lang": "en.*",
@@ -85,6 +134,14 @@ export function YtDlpToolView({ toolId }: YtDlpToolViewProps) {
   );
 
   const url = String(params["ytdlp-url-input"] ?? "");
+  const trimmedUrl = url.trim();
+  const isFetchedForCurrentUrl =
+    Boolean(trimmedUrl) && playlistState.fetchedForUrl === trimmedUrl;
+  const playlistVideos = isFetchedForCurrentUrl ? playlistState.items : [];
+  const selectedIndices = useMemo(
+    () => (isFetchedForCurrentUrl ? playlistState.selectedIndices : []),
+    [isFetchedForCurrentUrl, playlistState.selectedIndices],
+  );
 
   const handleUrlChange = (raw: string) => {
     const cleaned = settings.ytdlpAutoFixUrl ? fixYoutubeUrl(raw) : raw;
@@ -92,25 +149,40 @@ export function YtDlpToolView({ toolId }: YtDlpToolViewProps) {
   };
 
   const handleFetchPlaylist = async () => {
-    if (!url.trim()) return;
+    if (!trimmedUrl) return;
+    const reqId = ++fetchSeqRef.current;
+    const target = trimmedUrl;
     setFetchingPlaylist(true);
     try {
-      const items = await tauriApi.fetchPlaylistVideos(url.trim());
-      setPlaylistVideos(items);
-      setSelectedIndices(items.map((v) => v.index));
-    } catch {
-      setPlaylistVideos([]);
+      const items = await tauriApi.fetchPlaylistVideos(target);
+      if (fetchSeqRef.current !== reqId) return;
+      setPlaylistState({
+        fetchedForUrl: target,
+        items,
+        selectedIndices: items.map((v) => v.index),
+        error: null,
+      });
+    } catch (err) {
+      if (fetchSeqRef.current !== reqId) return;
+      setPlaylistState({
+        fetchedForUrl: "",
+        items: [],
+        selectedIndices: [],
+        error: `Failed to fetch playlist: ${String(err)}`,
+      });
     } finally {
-      setFetchingPlaylist(false);
+      if (fetchSeqRef.current === reqId) {
+        setFetchingPlaylist(false);
+      }
     }
   };
 
   const extraParams = useMemo(() => {
-    if (toolId === "ytdlp_playlist" && selectedIndices.length > 0) {
-      return { selectedIndices };
+    if (toolId === "ytdlp_playlist" && isFetchedForCurrentUrl && selectedIndices.length > 0) {
+      return { url: trimmedUrl, selectedIndices };
     }
-    return {};
-  }, [toolId, selectedIndices]);
+    return { url: trimmedUrl };
+  }, [toolId, trimmedUrl, isFetchedForCurrentUrl, selectedIndices]);
 
   const built = useMemo(
     () =>
@@ -129,15 +201,108 @@ export function YtDlpToolView({ toolId }: YtDlpToolViewProps) {
     [toolId, effectiveOutDir, settings, params, extraParams],
   );
 
-  const handleExecute = async () => {
-    if (!url.trim()) return;
-    clearLogs();
-    startJob(toolId);
+  const playlistSelectionEmpty =
+    toolId === "ytdlp_playlist" &&
+    isFetchedForCurrentUrl &&
+    playlistVideos.length > 0 &&
+    selectedIndices.length === 0;
+
+  const canDownload = Boolean(
+    trimmedUrl &&
+      !built.validationError &&
+      !playlistSelectionEmpty,
+  );
+
+  const hasResumablePlaylist =
+    toolId === "ytdlp_playlist" &&
+    Boolean(pendingPlaylistResume) &&
+    (!trimmedUrl || trimmedUrl === pendingPlaylistResume?.targetUrl);
+
+  const canExecuteAction = canDownload || (hasResumablePlaylist && !built.validationError && !playlistSelectionEmpty);
+
+  const disabledReason = hasResumablePlaylist
+    ? built.validationError || (playlistSelectionEmpty ? "Select at least one playlist item" : undefined)
+    : !trimmedUrl
+      ? "Paste a media or playlist URL"
+      : built.validationError
+        ? built.validationError
+        : playlistSelectionEmpty
+          ? "Select at least one playlist item"
+          : undefined;
+
+  const archivePath = useMemo(
+    () =>
+      toolId === "ytdlp_playlist"
+        ? getPlaylistArchivePath(
+            effectiveOutDir,
+            String(params["dl-playlist-mode"] ?? "video"),
+          )
+        : "",
+    [toolId, effectiveOutDir, params],
+  );
+
+  useEffect(() => {
+    if (toolId !== "ytdlp_playlist" || !archivePath) return;
+    let cancelled = false;
+    tauriApi
+      .getYtdlpArchiveInfo(archivePath)
+      .then((info) => {
+        if (!cancelled) setArchiveInfo(info);
+      })
+      .catch(() => {
+        if (!cancelled) setArchiveInfo({ count: 0, ids: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [toolId, archivePath, lastFinish]);
+
+  const archiveIdSet = useMemo(
+    () => new Set(archiveInfo.ids),
+    [archiveInfo.ids],
+  );
+
+  const handleClearArchive = async () => {
+    if (!archivePath) return;
     try {
-      await tauriApi.executeYtdlp(built.args);
+      await tauriApi.clearYtdlpArchive(archivePath);
+      setArchiveInfo({ count: 0, ids: [] });
+    } catch {
+      // ignore fs errors
+    }
+  };
+
+  const launchDownload = async (
+    argsToRun: string[],
+    targetUrlUsed: string,
+    destination: string,
+    opts?: { unfiltered?: boolean; retry?: boolean },
+  ) => {
+    if (!canAcquireForegroundJob()) return;
+    clearLogs();
+    setRecoveryOpen(false);
+    const jobId = createJobId();
+    const started = startJob(toolId, destination, jobId);
+    if (!started) return;
+    if (toolId === "ytdlp_playlist") {
+      startPlaylistRun(jobId, targetUrlUsed, argsToRun, destination, {
+        unfiltered: opts?.unfiltered ?? true,
+        retry: opts?.retry ?? false,
+      });
+    }
+    setLastAttempt({
+      jobId,
+      toolId,
+      targetUrl: targetUrlUsed,
+      args: argsToRun,
+      destination,
+    });
+    try {
+      await tauriApi.executeYtdlp(argsToRun, jobId);
     } catch (err) {
       useJobStore.getState().appendLog(`Error: ${String(err)}`);
       useJobStore.getState().finishJob({
+        job_id: jobId,
         success: false,
         exit_code: -1,
         message: String(err),
@@ -145,23 +310,163 @@ export function YtDlpToolView({ toolId }: YtDlpToolViewProps) {
     }
   };
 
+  const handleExecute = async () => {
+    if (!canExecuteAction) return;
+    if (hasResumablePlaylist && pendingPlaylistResume) {
+      const resumeUrl = trimmedUrl || pendingPlaylistResume.targetUrl;
+      if (!trimmedUrl) {
+        setToolParam(toolId, "ytdlp-url-input", resumeUrl);
+      }
+      const resumeCmd =
+        trimmedUrl === pendingPlaylistResume.targetUrl && !built.validationError
+          ? built
+          : null;
+      const argsToRun = resumeCmd?.args.length ? resumeCmd.args : pendingPlaylistResume.args;
+      const dest = resumeCmd?.destination ?? pendingPlaylistResume.destination ?? effectiveOutDir;
+      await launchDownload(argsToRun, resumeUrl, dest, {
+        unfiltered: true,
+        retry: Boolean(playlistRun && playlistRun.targetUrl === resumeUrl),
+      });
+      return;
+    }
+    const rawRange = String(params["dl-playlist-items"] ?? "").trim().toLowerCase();
+    const hasCustomRange = Boolean(rawRange && rawRange !== "all");
+    const hasPartialSelection =
+      isFetchedForCurrentUrl &&
+      playlistVideos.length > 0 &&
+      selectedIndices.length < playlistVideos.length;
+    await launchDownload(
+      built.args,
+      trimmedUrl,
+      built.destination ?? effectiveOutDir,
+      { unfiltered: !hasCustomRange && !hasPartialSelection },
+    );
+  };
+
+  const handleRetryFailedItems = async (
+    indices: number[],
+    fallbackUrls: string[],
+  ) => {
+    if (indices.length > 0 && playlistRun?.targetUrl) {
+      const retryCmd = buildToolCommand(
+        "ytdlp_playlist",
+        "",
+        effectiveOutDir,
+        settings,
+        {
+          ...params,
+          "ytdlp-output-dir": effectiveOutDir,
+          "ytdlp-filename-format": settings.ytdlpFilenameFormat,
+        },
+        { url: playlistRun.targetUrl, selectedIndices: indices },
+      );
+      if (!retryCmd.validationError && retryCmd.args.length > 0) {
+        await launchDownload(
+          retryCmd.args,
+          playlistRun.targetUrl,
+          retryCmd.destination ?? effectiveOutDir,
+          { unfiltered: false, retry: true },
+        );
+        return;
+      }
+    }
+    if (fallbackUrls.length > 0) {
+      const retryUrl = fallbackUrls[0];
+      const retryCmd = buildToolCommand(
+        "ytdlp_playlist",
+        "",
+        effectiveOutDir,
+        settings,
+        {
+          ...params,
+          "ytdlp-output-dir": effectiveOutDir,
+          "ytdlp-filename-format": settings.ytdlpFilenameFormat,
+          "dl-playlist-items": "",
+        },
+        { url: retryUrl },
+      );
+      if (!retryCmd.validationError && retryCmd.args.length > 0) {
+        await launchDownload(
+          retryCmd.args,
+          retryUrl,
+          retryCmd.destination ?? effectiveOutDir,
+          { unfiltered: false, retry: true },
+        );
+      }
+    }
+  };
+
+  const ytdlpOutdated = useMemo(
+    () =>
+      getOutdatedToolIds(versions, latestVersions, loadingLocal, false).includes(
+        "ytdlp",
+      ),
+    [versions, latestVersions, loadingLocal],
+  );
+
+  const formatContext = useMemo(() => {
+    if (
+      !lastAttempt ||
+      lastAttempt.toolId !== toolId ||
+      lastFinish?.job_id !== lastAttempt.jobId
+    ) {
+      return null;
+    }
+    return analyzeFormatUnavailable({
+      logs,
+      finish: lastFinish,
+      lastArgs: lastAttempt.args,
+      targetUrl: lastAttempt.targetUrl,
+      ytdlpCookies: settings.ytdlpCookies,
+      denoVersion: versions.deno_installed,
+      ytdlpOutdated,
+    });
+  }, [
+    lastAttempt,
+    toolId,
+    lastFinish,
+    logs,
+    settings.ytdlpCookies,
+    versions.deno_installed,
+    ytdlpOutdated,
+  ]);
+
+  useEffect(() => {
+    if (!formatContext?.isUnavailable || !lastAttempt) return;
+    if (autoPromptedJobIdRef.current === lastAttempt.jobId) return;
+    autoPromptedJobIdRef.current = lastAttempt.jobId;
+    let cancelled = false;
+    const raf = requestAnimationFrame(() => {
+      if (!cancelled) setRecoveryOpen(true);
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [formatContext?.isUnavailable, lastAttempt]);
+
   useJobExecutor({
-    canExecute: Boolean(url.trim()),
-    disabledReason: "Paste a media or playlist URL",
-    actionLabel: "Download",
+    canExecute: canExecuteAction,
+    disabledReason,
+    actionLabel: hasResumablePlaylist ? "Resume" : "Download",
     onExecute: handleExecute,
     onCancel: () => tauriApi.cancelJob().catch(() => {}),
   });
 
   const toggleIndex = (idx: number) => {
-    setSelectedIndices((prev) =>
-      prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx],
-    );
+    setPlaylistState((prev) => {
+      if (prev.fetchedForUrl !== trimmedUrl) return prev;
+      const next = prev.selectedIndices.includes(idx)
+        ? prev.selectedIndices.filter((i) => i !== idx)
+        : [...prev.selectedIndices, idx];
+      return { ...prev, selectedIndices: next };
+    });
   };
 
   return (
     <div className="flex flex-col gap-3.5">
-      <fieldset disabled={isRunning} className="contents">
+      <div className={cn("flex flex-col gap-3.5", isDownloading && "hidden")}>
+        <fieldset disabled={isRunning} className="contents">
         <section className="flex flex-col gap-2.5">
           <div className="flex items-end gap-2">
             <div className="flex-1">
@@ -197,24 +502,132 @@ export function YtDlpToolView({ toolId }: YtDlpToolViewProps) {
 
           <UrlMediaPreview url={url} />
 
-          {toolId === "ytdlp_playlist" && playlistVideos.length > 0 && (
-            <ScrollArea className="h-40 rounded-md border">
-              <div className="divide-y">
-                {playlistVideos.map((v) => (
-                  <label
-                    key={v.id}
-                    className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-xs hover:bg-accent/50"
-                  >
-                    <Checkbox
-                      checked={selectedIndices.includes(v.index)}
-                      onCheckedChange={() => toggleIndex(v.index)}
-                    />
-                    <span className="text-muted-foreground">#{v.index}</span>
-                    <span className="truncate">{v.title}</span>
-                  </label>
-                ))}
+          {(toolId === "ytdlp_audio" || toolId === "ytdlp_video") &&
+            isPlaylistOrAlbumUrl(url) && (
+              <div className="flex items-center justify-between gap-2 rounded-md border border-primary/30 bg-primary/10 px-3 py-1.5 text-xs">
+                <span className="truncate">
+                  Playlist link detected — current tab only downloads one item.
+                </span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => {
+                    setToolParam("ytdlp_playlist", "ytdlp-url-input", trimmedUrl);
+                    setActiveTool("ytdlp_playlist");
+                  }}
+                >
+                  Open in Playlist
+                </Button>
               </div>
-            </ScrollArea>
+            )}
+
+          {hasResumablePlaylist && pendingPlaylistResume && (
+            <div className="flex items-center justify-between gap-2 rounded-md border border-primary/30 bg-primary/10 px-3 py-2 text-xs">
+              <div className="flex min-w-0 flex-col">
+                <span className="font-medium">
+                  Interrupted playlist ready to resume
+                </span>
+                <span className="truncate text-[11px] text-muted-foreground">
+                  {formatResumeSummary(pendingPlaylistResume)}
+                </span>
+              </div>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={clearPendingResume}
+              >
+                Discard
+              </Button>
+            </div>
+          )}
+
+          {toolId === "ytdlp_playlist" && playlistState.error && (
+            <span className="text-xs text-destructive">{playlistState.error}</span>
+          )}
+
+          {toolId === "ytdlp_playlist" && playlistVideos.length > 0 && (
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-muted-foreground">
+                  Selected {selectedIndices.length} / {playlistVideos.length}
+                </span>
+                <div className="flex items-center gap-1">
+                  {archiveIdSet.size > 0 && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() =>
+                        setPlaylistState((prev) => ({
+                          ...prev,
+                          selectedIndices: prev.items
+                            .filter((v) => !archiveIdSet.has(v.id))
+                            .map((v) => v.index),
+                        }))
+                      }
+                    >
+                      Select New
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() =>
+                      setPlaylistState((prev) => ({
+                        ...prev,
+                        selectedIndices: prev.items.map((v) => v.index),
+                      }))
+                    }
+                  >
+                    Select All
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() =>
+                      setPlaylistState((prev) => ({
+                        ...prev,
+                        selectedIndices: [],
+                      }))
+                    }
+                  >
+                    Clear
+                  </Button>
+                </div>
+              </div>
+              <ScrollArea className="h-40 rounded-md border">
+                <div className="divide-y">
+                  {playlistVideos.map((v) => {
+                    const alreadyArchived = archiveIdSet.has(v.id);
+                    return (
+                      <label
+                        key={v.id}
+                        className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-xs hover:bg-accent/50"
+                      >
+                        <Checkbox
+                          checked={selectedIndices.includes(v.index)}
+                          onCheckedChange={() => toggleIndex(v.index)}
+                        />
+                        <span className="text-muted-foreground">#{v.index}</span>
+                        <span className="min-w-0 flex-1 truncate">{v.title}</span>
+                        {alreadyArchived && (
+                          <Badge
+                            variant="outline"
+                            className="shrink-0 border-sky-500/30 bg-sky-500/10 text-[10px] text-sky-600 dark:text-sky-400"
+                          >
+                            Downloaded
+                          </Badge>
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
+              </ScrollArea>
+            </div>
           )}
         </section>
 
@@ -326,15 +739,36 @@ export function YtDlpToolView({ toolId }: YtDlpToolViewProps) {
                     { value: "audio", label: "Audio Only (MP3)" },
                   ]}
                 />
-                <InputField
-                  id="dl-playlist-items"
-                  label="Range Filter (optional)"
-                  placeholder="e.g. 1-5,8"
-                  value={String(params["dl-playlist-items"] ?? "")}
-                  onChange={(v) => setToolParam(toolId, "dl-playlist-items", v)}
-                />
+                <div className="flex flex-col gap-1">
+                  <InputField
+                    id="dl-playlist-items"
+                    label="Range Filter (optional)"
+                    placeholder="e.g. 1-5,8"
+                    value={String(params["dl-playlist-items"] ?? "")}
+                    onChange={(v) => setToolParam(toolId, "dl-playlist-items", v)}
+                  />
+                  {built.validationError && (
+                    <span className="text-[11px] text-destructive">
+                      {built.validationError}
+                    </span>
+                  )}
+                </div>
               </div>
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <SwitchField
+                  id="dl-playlist-folder"
+                  label="Create Playlist Folder"
+                  checked={Boolean(params["dl-playlist-folder"])}
+                  onCheckedChange={(v) => setToolParam(toolId, "dl-playlist-folder", v)}
+                />
+                <SwitchField
+                  id="dl-playlist-skip-downloaded"
+                  label="Skip Downloaded Items"
+                  checked={Boolean(params["dl-playlist-skip-downloaded"])}
+                  onCheckedChange={(v) =>
+                    setToolParam(toolId, "dl-playlist-skip-downloaded", v)
+                  }
+                />
                 <SwitchField
                   id="dl-playlist-autonumber"
                   label="Auto-Number Filenames"
@@ -350,6 +784,31 @@ export function YtDlpToolView({ toolId }: YtDlpToolViewProps) {
                   }
                 />
               </div>
+              {Boolean(params["dl-playlist-skip-downloaded"]) &&
+                archiveInfo.count > 0 && (
+                  <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground">
+                    <span>
+                      {archiveInfo.count} downloaded{" "}
+                      {archiveInfo.count === 1 ? "item" : "items"} tracked in{" "}
+                      <code className="font-mono text-[11px]">
+                        .anedikit-archive-
+                        {String(params["dl-playlist-mode"] ?? "video") === "audio"
+                          ? "audio"
+                          : "video"}
+                        .txt
+                      </code>
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => void handleClearArchive()}
+                    >
+                      <RiDeleteBinLine data-icon="inline-start" />
+                      Clear History
+                    </Button>
+                  </div>
+                )}
             </FieldGroup>
           )}
 
@@ -393,10 +852,66 @@ export function YtDlpToolView({ toolId }: YtDlpToolViewProps) {
         </section>
       </fieldset>
 
-      <Separator />
-      <OutputTargetCard />
-      <CommandPreviewBar commandText={built.fullString} />
-      <LogDrawer />
+        <Separator />
+        <OutputTargetCard />
+        <CommandPreviewBar commandText={built.fullString} />
+      </div>
+      {toolId === "ytdlp_playlist" && playlistRun && (
+        <PlaylistTrackerCard
+          run={playlistRun}
+          isRunning={isDownloading}
+          progress={progress}
+          fetchedItems={playlistVideos}
+          onRetryFailed={(indices, urls) => void handleRetryFailedItems(indices, urls)}
+          onDismiss={clearPlaylistRun}
+        />
+      )}
+      <LogDrawer
+        expanded={isDownloading && !(toolId === "ytdlp_playlist" && playlistRun)}
+        hideDivider={isDownloading && !(toolId === "ytdlp_playlist" && playlistRun)}
+      />
+
+      {!isDownloading && formatContext?.isUnavailable && lastAttempt && (
+        <>
+          {!recoveryOpen && (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs">
+              <div className="flex min-w-0 items-center gap-2 text-amber-600 dark:text-amber-400">
+                <RiAlertLine className="size-4 shrink-0" />
+                <span className="truncate font-medium">
+                  Requested format was not available for this download.
+                </span>
+              </div>
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => setRecoveryOpen(true)}
+                className="shrink-0 border-amber-500/40 bg-background/80 hover:bg-background"
+              >
+                Recovery Options
+              </Button>
+            </div>
+          )}
+          <FormatUnavailableDialog
+            key={lastAttempt.jobId}
+            open={recoveryOpen}
+            onOpenChange={setRecoveryOpen}
+            context={formatContext}
+            baseArgs={lastAttempt.args}
+            isAudioTool={
+              toolId === "ytdlp_audio" ||
+              (toolId === "ytdlp_playlist" &&
+                params["dl-playlist-mode"] === "audio")
+            }
+            onRetryWithArgs={(nextArgs) => {
+              void launchDownload(
+                nextArgs,
+                lastAttempt.targetUrl,
+                lastAttempt.destination,
+              );
+            }}
+          />
+        </>
+      )}
     </div>
   );
 }

@@ -415,7 +415,9 @@ describe("buildYtDlpPlaylistCommand", () => {
     const cmd = buildYtDlpPlaylistCommand(url, "D:\\Out", { outputDir: "D:\\DL" });
     assert.deepEqual(cmd.args, [
       "--yes-playlist",
-      "-f", "bv*[height<=1080]+ba/b[height<=1080]/b[height<=1080]/b",
+      "--lazy-playlist",
+      "-c",
+      "-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
       "-S", "res:1080,vcodec:h264,acodec:aac,ext:mp4",
       "--merge-output-format", "mp4",
       "--embed-thumbnail", "--convert-thumbnails", "jpg", "--embed-metadata",
@@ -425,12 +427,45 @@ describe("buildYtDlpPlaylistCommand", () => {
       "--compat-options", "manifest-filesize-approx",
       "--extractor-args", "youtube:player_client=android,web",
       "--no-mtime",
+      "--retry-sleep", "http:exp=1:20",
+      "--retry-sleep", "fragment:exp=1:20",
+      "--sleep-interval", "1",
+      "--max-sleep-interval", "3",
       "--restrict-filenames",
       "--trim-filenames", "249",
       "-P", "D:\\DL",
-      "-o", "%(playlist_title)s/%(title)s [%(id)s].%(ext)s",
+      "-o", "%(title)s [%(id)s].%(ext)s",
       url,
     ]);
+  });
+
+  it("should put playlist items in a playlist subfolder when dl-playlist-folder is checked", () => {
+    const cmd = withFields(
+      { "dl-playlist-folder": { checked: true }, "dl-playlist-autonumber": { checked: true } },
+      () => buildYtDlpPlaylistCommand(url, "D:\\Out", { outputDir: "D:\\DL" }),
+    );
+    assert.equal(
+      cmd.args[cmd.args.indexOf("-o") + 1],
+      "%(playlist_title)s/%(playlist_index)s - %(title)s [%(id)s].%(ext)s",
+    );
+  });
+
+  it("should enable archive tracking and error tolerance when checked", () => {
+    const cmd = withFields(
+      {
+        "dl-playlist-skip-downloaded": { checked: true },
+        "dl-playlist-ignore-errors": { checked: true },
+        "dl-playlist-mode": { value: "audio" },
+      },
+      () => buildYtDlpPlaylistCommand(url, "D:\\Out", { outputDir: "D:\\DL" }),
+    );
+    assert.ok(cmd.args.includes("-i"));
+    assert.ok(cmd.args.includes("--no-abort-on-error"));
+    assert.ok(cmd.args.includes("-w"));
+    assert.equal(
+      cmd.args[cmd.args.indexOf("--download-archive") + 1],
+      "D:\\DL\\.anedikit-archive-audio.txt",
+    );
   });
 
   it("should filter selected indices to positive integers", () => {

@@ -11,7 +11,41 @@ use tauri::Emitter;
 use std::os::windows::process::CommandExt;
 
 pub(crate) static BINARY_PATH_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+static TOOL_VERSIONS_CACHE: LazyLock<Mutex<Option<(std::time::Instant, HashMap<String, String>)>>> =
+    LazyLock::new(|| Mutex::new(None));
+const TOOL_VERSIONS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 static ACTIVE_TOOL_CHILD_PID: LazyLock<Mutex<Option<u32>>> = LazyLock::new(|| Mutex::new(None));
+
+fn invalidate_tool_caches() {
+    *BINARY_PATH_CACHE.lock().unwrap() = None;
+    *TOOL_VERSIONS_CACHE.lock().unwrap() = None;
+}
+
+fn run_command_bounded(bin: &str, args: &[&str], timeout: std::time::Duration) -> Option<std::process::Output> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let mut child = cmd.spawn().ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    }
+}
 static TOOL_UPDATE_CANCELLED: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(false));
 static ACTIVE_TEMP_PATHS: LazyLock<Mutex<Vec<std::path::PathBuf>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
@@ -34,6 +68,19 @@ pub(crate) fn cleanup_temp_paths() {
     }
 }
 
+pub(crate) fn is_managed_binary(bin: &str) -> bool {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let bin_dir = std::path::Path::new(&local_app_data)
+            .join("ASDK")
+            .join("Shared")
+            .join("bin");
+        if bin_dir.join(format!("{}.exe", bin)).is_file() || bin_dir.join(bin).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn find_binary(bin: &str) -> String {
     let mut cache = BINARY_PATH_CACHE.lock().unwrap();
     if cache.is_none() {
@@ -50,6 +97,278 @@ pub(crate) fn find_binary(bin: &str) -> String {
         map.insert(bin.to_string(), resolved.clone());
     }
     resolved
+}
+
+pub(crate) fn configure_ytdlp_env(cmd: &mut Command) {
+    let mut extra_dirs: Vec<std::path::PathBuf> = Vec::new();
+    for bin_name in ["deno", "ffmpeg"] {
+        let bin = find_binary(bin_name);
+        let p = std::path::Path::new(&bin);
+        if p.is_file() {
+            if let Some(parent) = p.parent() {
+                if !extra_dirs.iter().any(|d| d == parent) {
+                    extra_dirs.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    if !extra_dirs.is_empty() {
+        let existing = std::env::var_os("PATH").unwrap_or_default();
+        let existing_dirs = std::env::split_paths(&existing);
+        let mut combined = extra_dirs;
+        for dir in existing_dirs {
+            if !combined.iter().any(|d| d == &dir) {
+                combined.push(dir);
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(combined) {
+            cmd.env("PATH", joined);
+        }
+    }
+}
+
+fn fork_cookie_candidates(
+    fork_id: &str,
+    config_dir: Option<&std::path::Path>,
+    local_dir: Option<&std::path::Path>,
+    home_dir: Option<&std::path::Path>,
+) -> Option<(&'static str, Vec<std::path::PathBuf>)> {
+    let mut candidates = Vec::new();
+    let engine = match fork_id {
+        "waterfox" => {
+            if let Some(cfg) = config_dir {
+                candidates.push(cfg.join("Waterfox"));
+            }
+            if let Some(home) = home_dir {
+                candidates.push(home.join(".waterfox"));
+                candidates.push(
+                    home.join(".var")
+                        .join("app")
+                        .join("net.waterfox.Waterfox")
+                        .join(".waterfox"),
+                );
+            }
+            "firefox"
+        }
+        "librewolf" => {
+            if let Some(cfg) = config_dir {
+                candidates.push(cfg.join("librewolf"));
+                candidates.push(cfg.join("LibreWolf"));
+            }
+            if let Some(home) = home_dir {
+                candidates.push(home.join(".librewolf"));
+                candidates.push(
+                    home.join(".var")
+                        .join("app")
+                        .join("io.gitlab.librewolf-community.LibreWolf")
+                        .join(".librewolf"),
+                );
+            }
+            "firefox"
+        }
+        "zen" => {
+            if let Some(cfg) = config_dir {
+                candidates.push(cfg.join("zen"));
+                candidates.push(cfg.join("ZenBrowser"));
+            }
+            if let Some(home) = home_dir {
+                candidates.push(home.join(".zen"));
+                candidates.push(
+                    home.join(".var")
+                        .join("app")
+                        .join("app.zen_browser.zen")
+                        .join(".zen"),
+                );
+            }
+            "firefox"
+        }
+        "floorp" => {
+            if let Some(cfg) = config_dir {
+                candidates.push(cfg.join("Floorp"));
+            }
+            if let Some(home) = home_dir {
+                candidates.push(home.join(".floorp"));
+                candidates.push(
+                    home.join(".var")
+                        .join("app")
+                        .join("one.ablaze.floorp")
+                        .join(".floorp"),
+                );
+            }
+            "firefox"
+        }
+        "mullvad" => {
+            if let Some(cfg) = config_dir {
+                candidates.push(cfg.join("Mullvad").join("MullvadBrowser"));
+                candidates.push(cfg.join("MullvadBrowser"));
+            }
+            if let Some(home) = home_dir {
+                candidates.push(home.join(".mullvad").join("mullvadbrowser"));
+                candidates.push(
+                    home.join(".var")
+                        .join("app")
+                        .join("net.mullvad.MullvadBrowser")
+                        .join(".mullvad")
+                        .join("mullvadbrowser"),
+                );
+            }
+            "firefox"
+        }
+        "opera_gx" => {
+            if let Some(cfg) = config_dir {
+                candidates.push(cfg.join("Opera Software").join("Opera GX Stable"));
+                candidates.push(cfg.join("com.operasoftware.OperaGX"));
+                candidates.push(cfg.join("opera-gx"));
+            }
+            if let Some(local) = local_dir {
+                candidates.push(local.join("Opera Software").join("Opera GX Stable"));
+            }
+            "chromium"
+        }
+        "thorium" => {
+            if let Some(local) = local_dir {
+                candidates.push(local.join("Thorium").join("User Data"));
+            }
+            if let Some(cfg) = config_dir {
+                candidates.push(cfg.join("Thorium"));
+                candidates.push(cfg.join("thorium"));
+            }
+            "chromium"
+        }
+        "helium" => {
+            if let Some(local) = local_dir {
+                candidates.push(local.join("imput").join("Helium").join("User Data"));
+            }
+            if let Some(cfg) = config_dir {
+                candidates.push(cfg.join("net.imput.helium"));
+            }
+            "chromium"
+        }
+        "supermium" => {
+            if let Some(local) = local_dir {
+                candidates.push(local.join("Supermium").join("User Data"));
+            }
+            "chromium"
+        }
+        "yandex" => {
+            if let Some(local) = local_dir {
+                candidates.push(local.join("Yandex").join("YandexBrowser").join("User Data"));
+            }
+            if let Some(cfg) = config_dir {
+                candidates.push(cfg.join("Yandex").join("YandexBrowser"));
+                candidates.push(cfg.join("yandex-browser"));
+            }
+            "chromium"
+        }
+        "arc" => {
+            if let Some(local) = local_dir {
+                let packages_dir = local.join("Packages");
+                if let Ok(entries) = std::fs::read_dir(&packages_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if name.to_string_lossy().starts_with("TheBrowserCompany.Arc_") {
+                            candidates.push(
+                                entry
+                                    .path()
+                                    .join("LocalCache")
+                                    .join("Local")
+                                    .join("Arc")
+                                    .join("User Data"),
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(cfg) = config_dir {
+                candidates.push(cfg.join("Arc").join("User Data"));
+            }
+            "chromium"
+        }
+        _ => return None,
+    };
+
+    Some((engine, candidates))
+}
+
+fn resolve_ytdlp_cookie_browser_with_dirs(
+    spec: &str,
+    config_dir: Option<&std::path::Path>,
+    local_dir: Option<&std::path::Path>,
+    home_dir: Option<&std::path::Path>,
+) -> String {
+    let trimmed = spec.trim();
+    let normalized = trimmed.to_ascii_lowercase();
+    if let Some((engine, candidates)) =
+        fork_cookie_candidates(&normalized, config_dir, local_dir, home_dir)
+    {
+        if let Some(chosen) = candidates
+            .iter()
+            .find(|p| p.is_dir())
+            .cloned()
+            .or_else(|| candidates.into_iter().next())
+        {
+            return format!("{}:{}", engine, chosen.to_string_lossy());
+        }
+    }
+    trimmed.to_string()
+}
+
+fn os_cookie_dirs() -> (
+    Option<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+) {
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+
+    #[cfg(target_os = "windows")]
+    let config_dir = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let config_dir = home_dir
+        .as_ref()
+        .map(|h| h.join("Library").join("Application Support"));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| home_dir.as_ref().map(|h| h.join(".config")));
+
+    #[cfg(target_os = "windows")]
+    let local_dir = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let local_dir = config_dir.clone();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let local_dir = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| home_dir.as_ref().map(|h| h.join(".local").join("share")));
+
+    (config_dir, local_dir, home_dir)
+}
+
+pub(crate) fn resolve_ytdlp_cookie_browser(spec: &str) -> String {
+    let (config_dir, local_dir, home_dir) = os_cookie_dirs();
+    resolve_ytdlp_cookie_browser_with_dirs(
+        spec,
+        config_dir.as_deref(),
+        local_dir.as_deref(),
+        home_dir.as_deref(),
+    )
+}
+
+pub(crate) fn resolve_ytdlp_cookie_args(args: &mut [String]) {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--cookies-from-browser" && i + 1 < args.len() {
+            args[i + 1] = resolve_ytdlp_cookie_browser(&args[i + 1]);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = args[i].strip_prefix("--cookies-from-browser=") {
+            let resolved = resolve_ytdlp_cookie_browser(val);
+            args[i] = format!("--cookies-from-browser={resolved}");
+        }
+        i += 1;
+    }
 }
 
 pub(crate) fn resolve_binary_path(bin: &str) -> String {
@@ -94,15 +413,79 @@ pub(crate) fn resolve_binary_path(bin: &str) -> String {
     bin.to_string()
 }
 
-#[tauri::command]
-pub fn check_tool_versions() -> HashMap<String, String> {
+fn parse_ffmpeg_version(output: &str) -> Option<String> {
+    if let Some(pos) = output.find("extra-version=") {
+        let sub = &output[pos + 14..];
+        let date_str = sub
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>();
+        if date_str.len() == 8 {
+            return Some(format!(
+                "{}-{}-{}",
+                &date_str[0..4],
+                &date_str[4..6],
+                &date_str[6..8]
+            ));
+        }
+    }
+    let line1 = output.lines().next()?;
+    let parts: Vec<&str> = line1.split_whitespace().collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let raw_ver = parts[2];
+    if let Some(last_dash) = raw_ver.rfind('-') {
+        let date_candidate = &raw_ver[last_dash + 1..];
+        if date_candidate.len() == 8 && date_candidate.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!(
+                "{}-{}-{}",
+                &date_candidate[0..4],
+                &date_candidate[4..6],
+                &date_candidate[6..8]
+            ));
+        }
+    }
+    if let Some((prefix, _suffix)) = raw_ver.split_once('-') {
+        if !prefix.is_empty()
+            && prefix.contains('.')
+            && prefix
+                .split('.')
+                .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Some(prefix.to_string());
+        }
+    }
+    Some(raw_ver.to_string())
+}
+
+fn probe_ffmpeg_family(bin_name: &str) -> String {
+    let bin = find_binary(bin_name);
+    if let Some(out) = run_command_bounded(&bin, &["-version"], PROBE_TIMEOUT) {
+        if out.status.success() {
+            if let Ok(s) = String::from_utf8(out.stdout) {
+                if let Some(ver) = parse_ffmpeg_version(&s) {
+                    return ver;
+                }
+            }
+        }
+    }
+    "Not Found".to_string()
+}
+
+fn check_tool_versions_internal(force: bool) -> HashMap<String, String> {
+    if !force {
+        let cache = TOOL_VERSIONS_CACHE.lock().unwrap();
+        if let Some((ts, ref cached)) = *cache {
+            if ts.elapsed() < TOOL_VERSIONS_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
     let t_ytdlp = std::thread::spawn(|| {
         let bin = find_binary("yt-dlp");
-        let mut cmd = Command::new(&bin);
-        cmd.arg("--version");
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-        if let Ok(out) = cmd.output() {
+        if let Some(out) = run_command_bounded(&bin, &["--version"], PROBE_TIMEOUT) {
             if out.status.success() {
                 if let Ok(s) = String::from_utf8(out.stdout) {
                     return s.trim().to_string();
@@ -114,11 +497,7 @@ pub fn check_tool_versions() -> HashMap<String, String> {
 
     let t_deno = std::thread::spawn(|| {
         let bin = find_binary("deno");
-        let mut cmd = Command::new(&bin);
-        cmd.arg("--version");
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-        if let Ok(out) = cmd.output() {
+        if let Some(out) = run_command_bounded(&bin, &["--version"], PROBE_TIMEOUT) {
             if out.status.success() {
                 if let Ok(s) = String::from_utf8(out.stdout) {
                     if let Some(line1) = s.lines().next() {
@@ -136,85 +515,13 @@ pub fn check_tool_versions() -> HashMap<String, String> {
         "Not Found".to_string()
     });
 
-    let t_ffmpeg = std::thread::spawn(|| {
-        let bin = find_binary("ffmpeg");
-        let mut cmd = Command::new(&bin);
-        cmd.arg("-version");
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                if let Ok(s) = String::from_utf8(out.stdout) {
-                    // Extract date stamp or release version e.g. from extra-version=20260811 or N-...-20260811
-                    if let Some(pos) = s.find("extra-version=") {
-                        let sub = &s[pos + 14..];
-                        let date_str = sub.chars().take_while(|c| c.is_ascii_digit()).collect::<String>();
-                        if date_str.len() == 8 {
-                            return format!("{}-{}-{}", &date_str[0..4], &date_str[4..6], &date_str[6..8]);
-                        }
-                    }
-                    if let Some(line1) = s.lines().next() {
-                        let parts: Vec<&str> = line1.split_whitespace().collect();
-                        if parts.len() >= 3 {
-                            let raw_ver = parts[2];
-                            // Check if git commit/date format e.g. N-126060-g03dc244a69-20260811
-                            if let Some(last_dash) = raw_ver.rfind('-') {
-                                let date_candidate = &raw_ver[last_dash + 1..];
-                                if date_candidate.len() == 8 && date_candidate.chars().all(|c| c.is_ascii_digit()) {
-                                    return format!("{}-{}-{}", &date_candidate[0..4], &date_candidate[4..6], &date_candidate[6..8]);
-                                }
-                            }
-                            return raw_ver.to_string();
-                        }
-                    }
-                }
-            }
-        }
-        "Not Found".to_string()
-    });
+    let t_ffmpeg = std::thread::spawn(|| probe_ffmpeg_family("ffmpeg"));
 
-    let t_ffprobe = std::thread::spawn(|| {
-        let bin = find_binary("ffprobe");
-        let mut cmd = Command::new(&bin);
-        cmd.arg("-version");
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                if let Ok(s) = String::from_utf8(out.stdout) {
-                    if let Some(pos) = s.find("extra-version=") {
-                        let sub = &s[pos + 14..];
-                        let date_str = sub.chars().take_while(|c| c.is_ascii_digit()).collect::<String>();
-                        if date_str.len() == 8 {
-                            return format!("{}-{}-{}", &date_str[0..4], &date_str[4..6], &date_str[6..8]);
-                        }
-                    }
-                    if let Some(line1) = s.lines().next() {
-                        let parts: Vec<&str> = line1.split_whitespace().collect();
-                        if parts.len() >= 3 {
-                            let raw_ver = parts[2];
-                            if let Some(last_dash) = raw_ver.rfind('-') {
-                                let date_candidate = &raw_ver[last_dash + 1..];
-                                if date_candidate.len() == 8 && date_candidate.chars().all(|c| c.is_ascii_digit()) {
-                                    return format!("{}-{}-{}", &date_candidate[0..4], &date_candidate[4..6], &date_candidate[6..8]);
-                                }
-                            }
-                            return raw_ver.to_string();
-                        }
-                    }
-                }
-            }
-        }
-        "Not Found".to_string()
-    });
+    let t_ffprobe = std::thread::spawn(|| probe_ffmpeg_family("ffprobe"));
 
     let t_python = std::thread::spawn(|| {
         let bin = find_binary("python");
-        let mut cmd = Command::new(&bin);
-        cmd.arg("--version");
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-        if let Ok(out) = cmd.output() {
+        if let Some(out) = run_command_bounded(&bin, &["--version"], PROBE_TIMEOUT) {
             if out.status.success() {
                 let out_str = String::from_utf8_lossy(&out.stdout);
                 let err_str = String::from_utf8_lossy(&out.stderr);
@@ -232,13 +539,8 @@ pub fn check_tool_versions() -> HashMap<String, String> {
             }
         }
 
-        // Fallback to py -3 --version on Windows
         let bin_py = find_binary("py");
-        let mut cmd_py = Command::new(&bin_py);
-        cmd_py.args(["-3", "--version"]);
-        #[cfg(windows)]
-        cmd_py.creation_flags(0x08000000);
-        if let Ok(out) = cmd_py.output() {
+        if let Some(out) = run_command_bounded(&bin_py, &["-3", "--version"], PROBE_TIMEOUT) {
             if out.status.success() {
                 let out_str = String::from_utf8_lossy(&out.stdout);
                 let err_str = String::from_utf8_lossy(&out.stderr);
@@ -269,20 +571,33 @@ pub fn check_tool_versions() -> HashMap<String, String> {
     map.insert("ytdlp".to_string(), ytdlp_ver.clone());
     map.insert("yt-dlp".to_string(), ytdlp_ver.clone());
     map.insert("ytdlp_installed".to_string(), ytdlp_ver);
+    map.insert("ytdlp_managed".to_string(), is_managed_binary("yt-dlp").to_string());
 
     map.insert("deno".to_string(), deno_ver.clone());
     map.insert("deno_installed".to_string(), deno_ver);
+    map.insert("deno_managed".to_string(), is_managed_binary("deno").to_string());
 
     map.insert("ffmpeg".to_string(), ffmpeg_ver.clone());
     map.insert("ffmpeg_installed".to_string(), ffmpeg_ver);
+    map.insert("ffmpeg_managed".to_string(), is_managed_binary("ffmpeg").to_string());
 
     map.insert("ffprobe".to_string(), ffprobe_ver.clone());
     map.insert("ffprobe_installed".to_string(), ffprobe_ver);
+    map.insert("ffprobe_managed".to_string(), is_managed_binary("ffprobe").to_string());
 
     map.insert("python".to_string(), python_ver.clone());
     map.insert("python_installed".to_string(), python_ver);
 
+    *TOOL_VERSIONS_CACHE.lock().unwrap() = Some((std::time::Instant::now(), map.clone()));
     map
+}
+
+#[tauri::command]
+pub async fn check_tool_versions(force: Option<bool>) -> Result<HashMap<String, String>, String> {
+    let do_force = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || check_tool_versions_internal(do_force))
+        .await
+        .map_err(|e| format!("Tool version check failed: {}", e))
 }
 
 pub(crate) fn format_size(bytes: u64) -> String {
@@ -552,11 +867,7 @@ pub(crate) fn update_tool_internal(app: &tauri::AppHandle, tool_name: String) ->
     let clean_name = tool_name.trim().to_lowercase().replace('_', "-");
     match clean_name.as_str() {
         "yt-dlp" | "ytdlp" => {
-            let bin = find_binary("yt-dlp");
-            let is_existing = (bin != "yt-dlp" && std::path::Path::new(&bin).is_file())
-                || std::path::Path::new(&bin).is_file();
-
-            if !is_existing {
+            if !is_managed_binary("yt-dlp") {
                 let target_dir = if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
                     std::path::PathBuf::from(local_app_data)
                         .join("ASDK")
@@ -575,6 +886,8 @@ pub(crate) fn update_tool_internal(app: &tauri::AppHandle, tool_name: String) ->
                 }
                 return Ok("yt-dlp successfully downloaded and installed.".into());
             }
+
+            let bin = find_binary("yt-dlp");
 
             let mut cmd = Command::new(&bin);
             cmd.arg("-U");
@@ -906,9 +1219,11 @@ pub(crate) fn update_tool_internal(app: &tauri::AppHandle, tool_name: String) ->
 
 #[tauri::command]
 pub async fn update_tool(app_handle: tauri::AppHandle, tool_name: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || update_tool_internal(&app_handle, tool_name))
+    let res = tauri::async_runtime::spawn_blocking(move || update_tool_internal(&app_handle, tool_name))
         .await
-        .map_err(|e| format!("Update task failed: {}", e))?
+        .map_err(|e| format!("Update task failed: {}", e))?;
+    invalidate_tool_caches();
+    res
 }
 
 pub(crate) fn delete_tool_internal(tool_name: String) -> Result<String, String> {
@@ -957,9 +1272,11 @@ pub(crate) fn delete_tool_internal(tool_name: String) -> Result<String, String> 
 
 #[tauri::command]
 pub async fn delete_tool(tool_name: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || delete_tool_internal(tool_name))
+    let res = tauri::async_runtime::spawn_blocking(move || delete_tool_internal(tool_name))
         .await
-        .map_err(|e| format!("Delete task failed: {}", e))?
+        .map_err(|e| format!("Delete task failed: {}", e))?;
+    invalidate_tool_caches();
+    res
 }
 
 #[tauri::command]
@@ -1002,4 +1319,83 @@ pub fn cancel_tool_update() -> Result<String, String> {
     }
     cleanup_temp_paths();
     Ok("Tool update cancelled".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ffmpeg_version;
+
+    #[test]
+    fn parses_btbn_extra_version_date() {
+        let out = "ffmpeg version N-12345-gabc Copyright\nconfiguration: --extra-version=20261205 --enable-gpl\n";
+        assert_eq!(parse_ffmpeg_version(out).as_deref(), Some("2026-12-05"));
+    }
+
+    #[test]
+    fn parses_gyan_dev_release_version_without_vendor_suffix() {
+        let out = "ffmpeg version 9.0.2-full_build-www.gyan.dev Copyright (c) 2000-2026\nbuilt with gcc\n";
+        assert_eq!(parse_ffmpeg_version(out).as_deref(), Some("9.0.2"));
+    }
+
+    #[test]
+    fn parses_trailing_date_and_plain_semver() {
+        let git_out = "ffmpeg version N-118000-g123456-20261209 Copyright\n";
+        assert_eq!(parse_ffmpeg_version(git_out).as_deref(), Some("2026-12-09"));
+
+        let plain_out = "ffmpeg version 6.1 Copyright\n";
+        assert_eq!(parse_ffmpeg_version(plain_out).as_deref(), Some("6.1"));
+    }
+
+    #[test]
+    fn resolves_niche_firefox_and_chromium_forks_to_engine_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "anedikit_cookie_test_{}",
+            std::process::id()
+        ));
+        let cfg = base.join("roaming");
+        let local = base.join("local");
+        let home = base.join("home");
+        let waterfox_dir = cfg.join("Waterfox");
+        let thorium_dir = local.join("Thorium").join("User Data");
+        std::fs::create_dir_all(&waterfox_dir).unwrap();
+        std::fs::create_dir_all(&thorium_dir).unwrap();
+
+        let wf = super::resolve_ytdlp_cookie_browser_with_dirs(
+            "waterfox",
+            Some(&cfg),
+            Some(&local),
+            Some(&home),
+        );
+        assert_eq!(wf, format!("firefox:{}", waterfox_dir.to_string_lossy()));
+
+        let th = super::resolve_ytdlp_cookie_browser_with_dirs(
+            "thorium",
+            Some(&cfg),
+            Some(&local),
+            Some(&home),
+        );
+        assert_eq!(th, format!("chromium:{}", thorium_dir.to_string_lossy()));
+
+        // Native yt-dlp browsers and explicit browser:profile specs pass through unchanged
+        assert_eq!(
+            super::resolve_ytdlp_cookie_browser_with_dirs(
+                "vivaldi",
+                Some(&cfg),
+                Some(&local),
+                Some(&home),
+            ),
+            "vivaldi"
+        );
+        assert_eq!(
+            super::resolve_ytdlp_cookie_browser_with_dirs(
+                "firefox:D:\\CustomProfile",
+                Some(&cfg),
+                Some(&local),
+                Some(&home),
+            ),
+            "firefox:D:\\CustomProfile"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

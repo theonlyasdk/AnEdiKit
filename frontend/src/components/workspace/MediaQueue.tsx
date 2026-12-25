@@ -7,16 +7,32 @@ import { useMediaStore, type BatchQueueItem } from "@/stores/useMediaStore";
 
 const QueueRow = memo(function QueueRow({
   item,
+  showFullPath,
   onRemove,
 }: {
   item: BatchQueueItem;
+  showFullPath: boolean;
   onRemove: (id: string) => void;
 }) {
   return (
     <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs">
-      <span className="truncate" title={item.filePath}>
-        {item.fileName}
-      </span>
+      <div className="flex min-w-0 flex-col">
+        <span className="truncate font-medium" title={item.filePath}>
+          {item.fileName}
+        </span>
+        {(showFullPath || item.error) && (
+          <span
+            className={
+              item.error
+                ? "truncate text-[10px] text-destructive"
+                : "truncate text-[10px] text-muted-foreground"
+            }
+            title={item.error || item.filePath}
+          >
+            {item.error || item.filePath}
+          </span>
+        )}
+      </div>
       <div className="flex shrink-0 items-center gap-1.5">
         <Badge
           variant={
@@ -26,6 +42,7 @@ const QueueRow = memo(function QueueRow({
                 ? "destructive"
                 : "outline"
           }
+          title={item.error}
         >
           {item.status}
         </Badge>
@@ -33,7 +50,8 @@ const QueueRow = memo(function QueueRow({
           variant="ghost"
           size="icon-xs"
           onClick={() => onRemove(item.id)}
-          title="Remove from queue"
+          title={`Remove ${item.fileName} from queue`}
+          aria-label={`Remove ${item.fileName} from queue`}
         >
           <RiCloseLine />
         </Button>
@@ -49,6 +67,12 @@ export function MediaQueue() {
 
   if (batchQueue.length === 0) return null;
 
+  const nameCounts = new Map<string, number>();
+  for (const item of batchQueue) {
+    const key = item.fileName.toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
+
   return (
     <section className="flex flex-col gap-1.5">
       <div className="flex items-center justify-between gap-2">
@@ -63,7 +87,12 @@ export function MediaQueue() {
       <ScrollArea className="max-h-36 rounded-md border">
         <div className="divide-y">
           {batchQueue.map((item) => (
-            <QueueRow key={item.id} item={item} onRemove={removeBatchFile} />
+            <QueueRow
+              key={item.id}
+              item={item}
+              showFullPath={(nameCounts.get(item.fileName.toLowerCase()) ?? 0) > 1}
+              onRemove={removeBatchFile}
+            />
           ))}
         </div>
       </ScrollArea>

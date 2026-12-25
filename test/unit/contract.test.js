@@ -22,6 +22,7 @@ import { STORAGE_KEYS } from "../../src/js/storage.js";
 const NAMESPACE = "anedikit:";
 
 const CONFIG_ONLY_TOOLS = new Set([
+  "media_presets",
   "settings",
   "pdf",
   "pdf_organize",

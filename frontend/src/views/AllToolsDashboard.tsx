@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import {
   RiApps2Line,
   RiFolderOpenLine,
@@ -104,13 +104,24 @@ const DashboardTile = memo(function DashboardTile({
 
 export function AllToolsDashboard() {
   const setActiveTool = useNavigationStore((s) => s.setActiveTool);
-  const setInputFile = useMediaStore((s) => s.setInputFile);
+  const selectAndProbeFile = useMediaStore((s) => s.selectAndProbeFile);
   const addImageFiles = useMediaStore((s) => s.addImageFiles);
+  const setMergeFiles = useMediaStore((s) => s.setMergeFiles);
+  const setPdfRoutedFiles = useMediaStore((s) => s.setPdfRoutedFiles);
   const setToolParam = useToolParamsStore((s) => s.setToolParam);
   const history = useJobStore((s) => s.history);
 
   const [smartInput, setSmartInput] = useState("");
   const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    const onNativeDrop = (e: Event) => {
+      const paths = (e as CustomEvent<{ paths?: string[] }>).detail?.paths ?? [];
+      if (paths[0]) setSmartInput(paths[0]);
+    };
+    window.addEventListener("anedikit:native-drop", onNativeDrop);
+    return () => window.removeEventListener("anedikit:native-drop", onNativeDrop);
+  }, []);
 
   const suggestions = useMemo(() => {
     const raw = smartInput.trim();
@@ -166,8 +177,12 @@ export function AllToolsDashboard() {
         )
       ) {
         addImageFiles([raw]);
-      } else if (!toolId.startsWith("pdf_")) {
-        setInputFile(raw);
+      } else if (toolId.startsWith("pdf_")) {
+        setPdfRoutedFiles([raw]);
+      } else if (toolId === "merge") {
+        setMergeFiles([raw]);
+      } else {
+        void selectAndProbeFile(raw);
       }
     }
     setActiveTool(toolId);

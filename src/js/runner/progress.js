@@ -147,7 +147,21 @@ export function updateProgress(data) {
     if (playlist_total && playlist_total > 1) {
       parts.push(`${playlist_item || 1} of ${playlist_total}`);
     }
-    if (time) parts.push(time);
+    if (time) {
+      if (
+        time.startsWith("Time:") ||
+        time.startsWith("Size:") ||
+        time.startsWith("Downloading") ||
+        time.startsWith("Connecting") ||
+        time.startsWith("Loading") ||
+        time.startsWith("Executing") ||
+        time.startsWith("Completed")
+      ) {
+        parts.push(time);
+      } else {
+        parts.push(`Time: ${time}`);
+      }
+    }
     if (eta && eta !== "--:--" && eta !== "--:--:--") {
       parts.push(eta.startsWith("ETA:") ? eta : `ETA: ${eta}`);
     } else if (pct >= 100) {
